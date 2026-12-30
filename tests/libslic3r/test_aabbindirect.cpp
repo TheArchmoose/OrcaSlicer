@@ -7,12 +7,14 @@
 #include <cstddef>
 #include <libslic3r/TriangleMesh.hpp>
 #include <libslic3r/AABBTreeIndirect.hpp>
+#include <libslic3r/AABBTreeWide.hpp>
 #include <limits>
 #include <random>
 #include <utility>
 #include <vector>
 #include "libslic3r/Point.hpp"
 #include "libslic3r/libslic3r.h"
+#include "test_utils.hpp"
 
 using namespace Slic3r;
 
@@ -189,4 +191,50 @@ TEST_CASE("First ray hit matches the depth-first search", "[AABBIndirect]")
     }
     CHECK(hits > rays.size() / 2);
     CHECK(mismatches == 0);
+}
+
+TEST_CASE("The four-way ray tree returns the hits of the binary tree", "[AABBIndirect]")
+{
+    const TriangleMesh mesh = GENERATE(make_cube(1., 1., 1.), make_sphere(20., 0.1), load_model("extruder_idler.obj"), load_model("frog_legs.obj"));
+    const indexed_triangle_set &its = mesh.its;
+    const auto tree = AABBTreeIndirect::build_aabb_tree_over_indexed_triangle_set(its.vertices, its.indices);
+    const AABBTreeIndirect::WideRayTree wide_tree(tree);
+
+    const BoundingBoxf3 bbox = mesh.bounding_box();
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<double> unit(0., 1.);
+    std::uniform_int_distribution<size_t>  pick(0, its.indices.size() - 1);
+    size_t hits = 0, misses = 0, different = 0, worse = 0;
+    for (size_t i = 0; i < 60000; ++ i) {
+        const auto &face = its.indices[pick(rng)];
+        Vec3d origin, dir;
+        if (i % 3 == 0) {
+            // From just above a triangle.
+            const Vec3f normal = its_face_normal(its, face);
+            origin = ((its.vertices[face(0)] + its.vertices[face(1)] + its.vertices[face(2)]) / 3.f + 0.01f * normal).cast<double>();
+            dir    = Vec3d(unit(rng) - 0.5, unit(rng) - 0.5, unit(rng) - 0.5).normalized();
+        } else {
+            origin = bbox.min + bbox.size().cwiseProduct(Vec3d(unit(rng), unit(rng), unit(rng))) * 1.4 - 0.2 * bbox.size();
+            if (i % 3 == 1)
+                // Through a vertex, which touches box corners. There the binary tree loses some hits to rounding.
+                dir = its.vertices[face(0)].cast<double>() - origin;
+            else {
+                // Along an axis, both ways.
+                dir = Vec3d::Zero();
+                dir(int(i / 3 % 3)) = i / 9 % 2 == 0 ? 1. : -1.;
+            }
+        }
+        igl::Hit<float> expected { -1, -1, 0.f, 0.f, 0.f }, actual { -1, -1, 0.f, 0.f, 0.f };
+        const bool expected_hit = AABBTreeIndirect::intersect_ray_first_hit(its.vertices, its.indices, tree, origin, dir, expected);
+        const bool actual_hit   = wide_tree.intersect_ray_first_hit(its.vertices, its.indices, origin, dir, actual);
+        ++ (expected_hit ? hits : misses);
+        if (i % 3 == 1)
+            worse += expected_hit && (! actual_hit || actual.t > expected.t);
+        else
+            different += expected_hit != actual_hit || expected.id != actual.id || expected.t != actual.t;
+    }
+    CHECK(hits > 0);
+    CHECK(misses > 0);
+    CHECK(different == 0);
+    CHECK(worse == 0);
 }
