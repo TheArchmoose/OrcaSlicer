@@ -195,11 +195,13 @@ void SkeletalTrapezoidationGraph::collapseSmallEdges(coord_t snap_dist)
     ankerl::unordered_dense::map<edge_t*, Edges::iterator> edge_locator;
     ankerl::unordered_dense::map<node_t*, Nodes::iterator> node_locator;
     
+    edge_locator.reserve(edges.size());
     for (auto edge_it = edges.begin(); edge_it != edges.end(); ++edge_it)
     {
         edge_locator.emplace(&*edge_it, edge_it);
     }
     
+    node_locator.reserve(nodes.size());
     for (auto node_it = nodes.begin(); node_it != nodes.end(); ++node_it)
     {
         node_locator.emplace(&*node_it, node_it);

@@ -2187,8 +2187,12 @@ TEST_CASE("The Voronoi integer computes and rounds like Boost's", "[Voronoi]")
 
         bool same() const
         {
-            return boost.count() == ours.count() && std::equal(boost.chunks(), boost.chunks() + boost.size(), ours.chunks()) &&
-                   boost.p() == ours.p();
+            if (boost.count() != ours.count() || boost.p() != ours.p())
+                return false;
+            for (size_t i = 0; i < boost.size(); ++i)
+                if (boost.chunks()[i] != ours.chunk(i))
+                    return false;
+            return true;
         }
     };
 
@@ -2226,8 +2230,10 @@ TEST_CASE("The Voronoi diagram of a rough outline is the one Boost builds", "[Vo
 {
     // Fine steps on a large outline are what doubles are not exact enough for.
     const double                          radius = GENERATE(3e6, 1e8);
+    // Shallow steps, and deep notches between nearly parallel segments.
+    const double                          lowest = GENERATE(0.95, 0.3);
     std::mt19937                          generator(1);
-    std::uniform_real_distribution<double> roughness(0.95, 1.);
+    std::uniform_real_distribution<double> roughness(lowest, 1.);
     Points                                points;
     for (size_t i = 0; i < 1000; ++i)
         points.emplace_back(Point(radius * roughness(generator), 0.).rotated(2. * PI * double(i) / 1000.));
