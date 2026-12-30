@@ -2196,6 +2196,10 @@ void SkeletalTrapezoidation::connectJunctions(ptr_vector_t<LineJunctions>& edge_
 
     EdgeSet passed_odd_edges;
 
+    // Kept from one quad to the next, to reuse their memory.
+    LineJunctions from_junctions;
+    LineJunctions to_junctions;
+
     while (!unprocessed_quad_starts.empty())
     {
         edge_t* poly_domain_start = *unprocessed_quad_starts.begin();
@@ -2228,22 +2232,21 @@ void SkeletalTrapezoidation::connectJunctions(ptr_vector_t<LineJunctions>& edge_
                 edge_to_peak->data.setExtrusionJunctions(edge_junctions.back());
             }
             // The junctions on the edge(s) from the start of the quad to the node with highest R
-            LineJunctions from_junctions = *edge_to_peak->data.getExtrusionJunctions();
+            from_junctions = *edge_to_peak->data.getExtrusionJunctions();
             if (! edge_from_peak->twin->data.hasExtrusionJunctions())
             {
                 edge_junctions.emplace_back(std::make_shared<LineJunctions>());
                 edge_from_peak->twin->data.setExtrusionJunctions(edge_junctions.back());
             }
             // The junctions on the edge(s) from the end of the quad to the node with highest R
-            LineJunctions to_junctions = *edge_from_peak->twin->data.getExtrusionJunctions();
+            to_junctions = *edge_from_peak->twin->data.getExtrusionJunctions();
             if (edge_to_peak->prev)
             {
-                LineJunctions from_prev_junctions = *edge_to_peak->prev->data.getExtrusionJunctions();
+                const LineJunctions& from_prev_junctions = *edge_to_peak->prev->data.getExtrusionJunctions();
                 while (!from_junctions.empty() && !from_prev_junctions.empty() && from_junctions.back().perimeter_index <= from_prev_junctions.front().perimeter_index)
                 {
                     from_junctions.pop_back();
                 }
-                from_junctions.reserve(from_junctions.size() + from_prev_junctions.size());
                 from_junctions.insert(from_junctions.end(), from_prev_junctions.begin(), from_prev_junctions.end());
                 assert(!edge_to_peak->prev->prev);
                 if(edge_to_peak->prev->prev)
@@ -2254,12 +2257,11 @@ void SkeletalTrapezoidation::connectJunctions(ptr_vector_t<LineJunctions>& edge_
             }
             if (edge_from_peak->next)
             {
-                LineJunctions to_next_junctions = *edge_from_peak->next->twin->data.getExtrusionJunctions();
+                const LineJunctions& to_next_junctions = *edge_from_peak->next->twin->data.getExtrusionJunctions();
                 while (!to_junctions.empty() && !to_next_junctions.empty() && to_junctions.back().perimeter_index <= to_next_junctions.front().perimeter_index)
                 {
                     to_junctions.pop_back();
                 }
-                to_junctions.reserve(to_junctions.size() + to_next_junctions.size());
                 to_junctions.insert(to_junctions.end(), to_next_junctions.begin(), to_next_junctions.end());
                 assert(!edge_from_peak->next->next);
                 if(edge_from_peak->next->next)
