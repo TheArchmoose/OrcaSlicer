@@ -39,6 +39,7 @@
 #include <boost/nowide/cstdio.hpp>
 #include <boost/filesystem/path.hpp>
 #include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
 #include <tbb/parallel_reduce.h>
 
 #include <cstddef>
@@ -415,10 +416,9 @@ void GCodeProcessor::TimeMachine::reset()
     requested_accel_to_decel = -1.0f;
     klipper_junction_flush = 1.0f;
     klipper_queue_priming = true;
+    planned_accel_to_decel = -1.0f;
     time = 0.0f;
     stop_times = std::vector<StopTime>();
-    curr.reset();
-    prev.reset();
     gcode_time.reset();
     blocks = std::vector<TimeBlock>();
     g1_times_cache = G1TimesCache();
@@ -534,7 +534,7 @@ GCodeProcessor::TimeMachine::AdditionalBuffer GCodeProcessor::TimeMachine::merge
 // reserves cruising distance across a sequence, not separately in each segment.
 size_t GCodeProcessor::TimeMachine::plan_klipper(bool lazy)
 {
-    klipper_junction_flush = requested_accel_to_decel >= 0.0f ? 0.250f : 0.150f;
+    klipper_junction_flush = planned_accel_to_decel >= 0.0f ? 0.250f : 0.150f;
     klipper_queue_priming = false;
     size_t flush_count = blocks.size();
     bool update_flush_count = lazy;
@@ -3981,6 +3981,10 @@ void GCodeProcessor::reset()
     m_last_default_color_id = 0;
 
     m_options_z_corrector.reset();
+    m_custom_gcode_to_correct.reset();
+    m_lead_in.clear();
+    m_last_move_position = Vec3f::Zero();
+    m_queued_blocks = 0;
 
     m_detect_layer_based_on_tag = false;
 
@@ -4079,6 +4083,8 @@ void GCodeProcessor::process_file(const std::string& filename, std::function<voi
     m_result.id = next_result_id(s_result_id);
     initialize_result_moves();
     size_t parse_line_callback_cntr = 10000;
+    static constexpr size_t moves_per_batch = 1 << 16;
+    begin_batch(m_own_batch);
     m_parser.parse_file(filename, [this, cancel_callback, &parse_line_callback_cntr](GCodeReader& reader, const GCodeReader::GCodeLine& line) {
         if (-- parse_line_callback_cntr == 0) {
             // Don't call the cancel_callback() too often, do it every at every 10000'th line.
@@ -4087,7 +4093,12 @@ void GCodeProcessor::process_file(const std::string& filename, std::function<voi
                 cancel_callback();
         }
         this->process_gcode_line(line, true);
+        if (m_own_batch.m_moves.size() >= moves_per_batch) {
+            finish_batch(true);
+            begin_batch(m_own_batch);
+        }
     }, m_result.lines_ends);
+    finish_batch(true);
 
     // Don't post-process the G-code to update time stamps.
     this->finalize(false);
@@ -4105,18 +4116,19 @@ void GCodeProcessor::initialize(const std::string& filename)
 void GCodeProcessor::process_buffer(const std::string &buffer)
 {
     //FIXME maybe cache GCodeLine gline to be over multiple parse_buffer() invocations.
+    begin_batch(m_own_batch);
     m_parser.parse_buffer(buffer, [this](GCodeReader&, const GCodeReader::GCodeLine& line) {
         this->process_gcode_line(line, false);
     });
+    // Not in parallel: several of these may run at once, each on a thread that must not pick up another one meanwhile.
+    finish_batch(false);
 }
 
-void GCodeProcessor::process_buffer(const GCodeReader::ParsedBuffer& buffer, std::vector<ExtrusionMass>& masses, SpareBlocks* spare_blocks)
+void GCodeProcessor::read_batch(const GCodeReader::ParsedBuffer& buffer, MoveBatch& batch)
 {
-    masses.clear();
-    const ScopeGuard restore([this]() { m_pending_masses = nullptr; SpareBlocks::current = nullptr; });
-    m_pending_masses     = &masses;
-    SpareBlocks::current = spare_blocks;
+    begin_batch(batch);
     buffer.for_each_line([this](const GCodeReader::GCodeLine& line) { this->process_gcode_line(line, false); });
+    end_batch();
 }
 
 void GCodeProcessor::add_masses(const std::vector<ExtrusionMass>& masses)
@@ -4152,7 +4164,6 @@ void GCodeProcessor::update_exclusion_volume_path_check_result()
 
     const ExclusionVolumePathHit &hit = *check.first_hit;
     m_result.exclusion_volume_conflict_gcode_id = hit.gcode_id;
-    m_result.exclusion_volume_conflict_move_id = hit.move_id;
     m_result.exclusion_volume_conflict_move_type = static_cast<EMoveType>(hit.source_move_type);
     m_result.exclusion_volume_conflict_extruder_id = hit.extruder_id;
     m_result.exclusion_volume_conflict_region_id = hit.region_id;
@@ -4378,6 +4389,9 @@ void GCodeProcessor::process_gcode_line(const GCodeReader::GCodeLine& line, bool
         process_G1(line);
         return;
     }
+    // Any other line may change what the moves are limited by.
+    m_limits_changed = true;
+    const ScopeGuard limits_changed([this]() { m_limits_changed = true; });
     if (m_flavor == gcfKlipper)
     {
         if (ascii_iequals(cmd, "SET_VELOCITY_LIMIT"))
@@ -4945,7 +4959,7 @@ void GCodeProcessor::process_tags(const std::string_view comment, bool producers
             store_move_vertex(EMoveType::Color_change);
             CustomGCode::Item item = { static_cast<double>(m_end_position[2]), CustomGCode::ColorChange, filament_id + 1, color, "" };
             m_result.custom_gcode_per_print_z.emplace_back(item);
-            m_options_z_corrector.set();
+            correct_last_custom_gcode();
             process_custom_gcode_time(CustomGCode::ColorChange);
             process_filaments(CustomGCode::ColorChange);
         }
@@ -4958,7 +4972,7 @@ void GCodeProcessor::process_tags(const std::string_view comment, bool producers
         store_move_vertex(EMoveType::Pause_Print);
         CustomGCode::Item item = { static_cast<double>(m_end_position[2]), CustomGCode::PausePrint, get_filament_id() + 1, "", ""};
         m_result.custom_gcode_per_print_z.emplace_back(item);
-        m_options_z_corrector.set();
+        correct_last_custom_gcode();
         process_custom_gcode_time(CustomGCode::PausePrint);
         return;
     }
@@ -4968,7 +4982,7 @@ void GCodeProcessor::process_tags(const std::string_view comment, bool producers
         store_move_vertex(EMoveType::Custom_GCode);
         CustomGCode::Item item = { static_cast<double>(m_end_position[2]), CustomGCode::Custom, get_filament_id() + 1, "", ""};
         m_result.custom_gcode_per_print_z.emplace_back(item);
-        m_options_z_corrector.set();
+        correct_last_custom_gcode();
         return;
     }
 
@@ -5498,8 +5512,8 @@ void GCodeProcessor::process_G1(const GCodeReader::GCodeLine& line, const std::o
     const bool new_profile = m_overhang_profile_samples != 0;
     GCodeProcessorResult::OverhangRuns profile = take_overhang_profile(line, ETags::Overhang_Line);
     Vec3f start = Vec3f::Zero();
-    if (!profile.empty() && !m_result.moves.empty())
-        start = m_result.moves.back().position;
+    if (!profile.empty())
+        start = m_last_move_position;
     std::array<std::optional<double>, 4> g1_axes = { std::nullopt, std::nullopt, std::nullopt, std::nullopt };
     if (line.has_x()) g1_axes[X] = (double)line.x();
     if (line.has_y()) g1_axes[Y] = (double)line.y();
@@ -5522,8 +5536,7 @@ void GCodeProcessor::process_G1(const GCodeReader::GCodeLine& line, const std::o
     if (!new_profile && !line.has_x() && !line.has_y() && !line.has_z() && !line.has_e())
         return;
     // A piece in a role the metadata does not measure ends the split line instead of extending it.
-    GCodeProcessorResult::MoveVertex *move = !m_result.moves.empty() && line.cmd() == "G1" && m_result.moves.back().gcode_id == m_line_id &&
-        m_result.moves.back().type == EMoveType::Extrude && measures_overhang(m_extrusion_role) ? &m_result.moves.back() : nullptr;
+    GCodeProcessorResult::MoveVertex *move = line.cmd() == "G1" && measures_overhang(m_extrusion_role) ? extrusion_of_line() : nullptr;
     const unsigned int open_profile = std::exchange(m_open_overhang_line_profile, 0);
     if (move == nullptr)
         return;
@@ -5645,6 +5658,7 @@ void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes
         }
 
         if (exclusion_motion_type) {
+            const bool had_conflict = m_exclusion_volume_path_checker.result().first_hit.has_value();
             m_exclusion_volume_path_checker.check_motion(
                 Vec3d(m_start_position[X], m_start_position[Y], m_start_position[Z]),
                 Vec3d(m_end_position[X], m_end_position[Y], m_end_position[Z]),
@@ -5656,7 +5670,10 @@ void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes
                 *exclusion_motion_type,
                 static_cast<unsigned char>(type),
                 m_line_id,
-                m_result.moves.size());
+                0);
+            // The number of the move is only known once the moves before it are planned.
+            if (!had_conflict && m_exclusion_volume_path_checker.result().first_hit)
+                defer([this]() { m_result.exclusion_volume_conflict_move_id = m_result.moves.size(); });
         }
     }
 
@@ -5705,14 +5722,19 @@ void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes
 
         if (origin == G1DiscretizationOrigin::G1)
             m_extruded_last_z = m_end_position[Z];
-        // The queued blocks of the moves after the erased one follow them down the list.
-        if (const std::optional<size_t> erased = m_options_z_corrector.update(m_height)) {
-            for (TimeMachine& machine : m_time_processor.machines) {
-                for (TimeBlock& block : machine.blocks) {
-                    if (block.move_id > *erased)
-                        --block.move_id;
+        if (const std::optional<size_t> custom_gcode = std::exchange(m_custom_gcode_to_correct, std::nullopt)) {
+            m_result.custom_gcode_per_print_z[*custom_gcode].print_z = m_last_move_position.z();
+            defer([this, height = m_height]() {
+                // The queued blocks of the moves after the erased one follow them down the list.
+                if (const std::optional<size_t> erased = m_options_z_corrector.update(height)) {
+                    for (TimeMachine& machine : m_time_processor.machines) {
+                        for (TimeBlock& block : machine.blocks) {
+                            if (block.move_id > *erased)
+                                --block.move_id;
+                        }
+                    }
                 }
-            }
+            });
         }
 
         if (m_forced_width > 0.0f)
@@ -5752,302 +5774,7 @@ void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes
         }
     }
 
-    // time estimate section
-    auto move_length = [](const AxisCoords& delta_pos) {
-        float sq_xyz_length = sqr(delta_pos[X]) + sqr(delta_pos[Y]) + sqr(delta_pos[Z]);
-        return (sq_xyz_length > 0.0f) ? std::sqrt(sq_xyz_length) : std::abs(delta_pos[E]);
-    };
-
-    auto is_extrusion_only_move = [](const AxisCoords& delta_pos) {
-        return delta_pos[X] == 0.0f && delta_pos[Y] == 0.0f && delta_pos[Z] == 0.0f && delta_pos[E] != 0.0f;
-    };
-
-    float distance = move_length(delta_pos);
-    assert(distance != 0.0f);
-    float inv_distance = 1.0f / distance;
-
-    for (size_t i = 0; i < static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Count); ++i) {
-        TimeMachine& machine = m_time_processor.machines[i];
-        if (!machine.enabled)
-            continue;
-
-        TimeMachine::State& curr = machine.curr;
-        TimeMachine::State& prev = machine.prev;
-        std::vector<TimeBlock>& blocks = machine.blocks;
-
-        curr.feedrate = (delta_pos[E] == 0.0f) ?
-            minimum_travel_feedrate(static_cast<PrintEstimatedStatistics::ETimeMode>(i), m_feedrate) :
-            minimum_feedrate(static_cast<PrintEstimatedStatistics::ETimeMode>(i), m_feedrate);
-
-        //BBS: calculeta enter and exit direction
-        curr.enter_direction = { static_cast<float>(delta_pos[X]), static_cast<float>(delta_pos[Y]), static_cast<float>(delta_pos[Z]) };
-        float norm = curr.enter_direction.norm();
-        if (!is_extrusion_only_move(delta_pos))
-            curr.enter_direction = curr.enter_direction / norm;
-        curr.exit_direction = curr.enter_direction;
-        // Orca: a smooth arc meets the moves around it along its tangents, not along its end chords.
-        if (m_smooth_arc) {
-            if (m_smooth_arc->first_chord)
-                curr.enter_direction = m_smooth_arc->start_tangent;
-            if (m_smooth_arc->last_chord)
-                curr.exit_direction = m_smooth_arc->end_tangent;
-        }
-        curr.jd_unit_vec = Vec4f(static_cast<float>(delta_pos[X]),
-                                 static_cast<float>(delta_pos[Y]),
-                                 static_cast<float>(delta_pos[Z]),
-                                 static_cast<float>(delta_pos[E])).normalized();
-
-        TimeBlock block;
-        block.move_type = type;
-        // stamp the current SKIPPABLE type onto the block. Stamped stTimelapse inside the fleet-wide
-        // time_lapse_gcode regions; byte-inert because nothing reads the stamp until the injector
-        // consumes it.
-        block.skippable_type = m_skippable_type;
-        //BBS: don't calculate travel time into extrusion path, except travel inside start and end gcode.
-        block.role = (type != EMoveType::Travel || m_extrusion_role == erCustom) ? m_extrusion_role : erNone;
-        block.distance = distance;
-        block.g1_line_id = m_g1_line_id;
-        block.move_id = static_cast<unsigned int>(m_result.moves.size());
-        block.remaining_internal_g1_lines = remaining_internal_g1_lines.has_value() ? *remaining_internal_g1_lines : 0;
-        block.layer_id = std::max<unsigned int>(1, m_layer_id);
-        block.flags.prepare_stage = m_processing_start_custom_gcode;
-
-        //BBS: limite the cruise according to centripetal acceleration
-        //Only need to handle when both prev and curr segment has movement in x-y plane
-        // Orca: a smooth arc takes its own radius. The estimate below would read the turn from the previous
-        // move into the arc's first chord as its curvature.
-        if (m_smooth_arc)
-            curr.feedrate = std::min(curr.feedrate, std::sqrt(get_acceleration(static_cast<PrintEstimatedStatistics::ETimeMode>(i)) * m_smooth_arc->radius));
-        else if (m_flavor != gcfKlipper && (prev.exit_direction(0) != 0.0f || prev.exit_direction(1) != 0.0f) &&
-            (curr.enter_direction(0) != 0.0f || curr.enter_direction(1) != 0.0f)) {
-            Vec3f v1 = prev.exit_direction;
-            v1(2, 0) = 0.0f;
-            v1.normalize();
-            Vec3f v2 = curr.enter_direction;
-            v2(2, 0) = 0.0f;
-            v2.normalize();
-            float norm_diff = (v2 - v1).norm();
-            //BBS: don't need to consider limitation of centripetal acceleration
-            //when angle changing is larger than 28.96 degree or two lines are almost collinear.
-            //Attention!!! these two value must be same with MC side.
-            if (norm_diff < 0.5f && norm_diff > 0.00001f) {
-                //BBS: calculate angle
-                float dot = v1(0) * v2(0) + v1(1) * v2(1);
-                float cross = v1(0) * v2(1) - v1(1) * v2(0);
-                float angle = float(atan2(double(cross), double(dot)));
-                float sin_theta_2 = sqrt((1.0f - cos(angle)) * 0.5f);
-                float r = sqrt(sqr(delta_pos[X]) + sqr(delta_pos[Y])) * 0.5 / sin_theta_2;
-                float acc = get_acceleration(static_cast<PrintEstimatedStatistics::ETimeMode>(i));
-                curr.feedrate = std::min(curr.feedrate, sqrt(acc * r));
-            }
-        }
-
-        if (m_flavor == gcfKlipper && !is_extrusion_only_move(delta_pos)) {
-            const float max_velocity = get_axis_max_feedrate(static_cast<PrintEstimatedStatistics::ETimeMode>(i), X, m_machine_config_idx);
-            if (max_velocity > 0.0f)
-                curr.feedrate = std::min(curr.feedrate, max_velocity);
-        }
-        // Klipper applies E limits to retractions and moves without XY motion,
-        // not to positive extrusion along a printing path.
-        const bool limit_extruder = m_flavor != gcfKlipper || delta_pos[E] < 0.0 ||
-                                    (delta_pos[X] == 0.0 && delta_pos[Y] == 0.0);
-        // calculates block cruise feedrate
-        float min_feedrate_factor = 1.0f;
-        for (unsigned char a = X; a <= E; ++a) {
-            curr.axis_feedrate[a] = curr.feedrate * delta_pos[a] * inv_distance;
-            if (a == E)
-                curr.axis_feedrate[a] *= machine.extrude_factor_override_percentage;
-
-            curr.abs_axis_feedrate[a] = std::abs(curr.axis_feedrate[a]);
-            if (curr.abs_axis_feedrate[a] != 0.0f && (a != E || limit_extruder) &&
-                (m_flavor != gcfKlipper || a == Z || a == E)) {
-                float axis_max_feedrate = get_axis_max_feedrate(static_cast<PrintEstimatedStatistics::ETimeMode>(i), static_cast<Axis>(a), m_machine_config_idx);
-                if (axis_max_feedrate != 0.0f) min_feedrate_factor = std::min<float>(min_feedrate_factor, axis_max_feedrate / curr.abs_axis_feedrate[a]);
-            }
-        }
-        //BBS: update curr.feedrate
-        curr.feedrate *= min_feedrate_factor;
-        block.feedrate_profile.cruise = curr.feedrate;
-
-        if (min_feedrate_factor < 1.0f) {
-            for (unsigned char a = X; a <= E; ++a) {
-                curr.axis_feedrate[a] *= min_feedrate_factor;
-                curr.abs_axis_feedrate[a] *= min_feedrate_factor;
-            }
-        }
-
-        // calculates block acceleration
-        float acceleration;
-        if (m_flavor == gcfKlipper && is_extrusion_only_move(delta_pos)) {
-            // Klipper's max_extrude_only_accel. machine_max_acceleration_e is optional and some
-            // shipped profiles leave it at 0, so keep the non-zero retract fallback.
-            acceleration = get_axis_max_acceleration(static_cast<PrintEstimatedStatistics::ETimeMode>(i), E, m_machine_config_idx);
-            if (acceleration <= 0.0f)
-                acceleration = get_retract_acceleration(static_cast<PrintEstimatedStatistics::ETimeMode>(i));
-        } else
-            acceleration =
-                (m_flavor == gcfKlipper) ? get_acceleration(static_cast<PrintEstimatedStatistics::ETimeMode>(i)) :
-                (type == EMoveType::Travel) ? get_travel_acceleration(static_cast<PrintEstimatedStatistics::ETimeMode>(i)) :
-                (is_extrusion_only_move(delta_pos) ?
-                    get_retract_acceleration(static_cast<PrintEstimatedStatistics::ETimeMode>(i)) :
-                    get_acceleration(static_cast<PrintEstimatedStatistics::ETimeMode>(i)));
-
-        //BBS
-        for (unsigned char a = X; a <= E; ++a) {
-            if ((a == E && !limit_extruder) || (m_flavor == gcfKlipper && (a == X || a == Y)))
-                continue;
-            float axis_max_acceleration = get_axis_max_acceleration(static_cast<PrintEstimatedStatistics::ETimeMode>(i), static_cast<Axis>(a), m_machine_config_idx);
-            // An unset (0) limit means "no limit", as in the feedrate loop above. Only the Klipper
-            // planner divides by the block acceleration, so leave the Marlin path as it was.
-            if (m_flavor == gcfKlipper && axis_max_acceleration <= 0.0f)
-                continue;
-            if (acceleration * std::abs(delta_pos[a]) * inv_distance > axis_max_acceleration)
-                acceleration = axis_max_acceleration / (std::abs(delta_pos[a]) * inv_distance);
-        }
-
-        block.acceleration = acceleration;
-        if (m_flavor == gcfKlipper) {
-            block.junction_deviation = get_junction_deviation(static_cast<PrintEstimatedStatistics::ETimeMode>(i), acceleration);
-            const float cruise_acceleration = machine.requested_accel_to_decel >= 0.0f ?
-                std::min(machine.acceleration, machine.requested_accel_to_decel) :
-                machine.acceleration * (1.0f - machine.minimum_cruise_ratio);
-            block.mcr_delta_v2 = 2.0f * distance * std::min(acceleration, cruise_acceleration);
-        }
-
-        static const float PREVIOUS_FEEDRATE_THRESHOLD = 0.0001f;
-        const bool has_prev_move = !blocks.empty() && prev.feedrate > PREVIOUS_FEEDRATE_THRESHOLD;
-
-        // Orca: junction deviation where the firmware uses it (Klipper always, Marlin 2 with M205 J).
-        // Negative leaves the classic jerk path below unchanged.
-        const float vmax_junction_jd = calc_vmax_junction_deviation(block, prev, curr, has_prev_move,
-                                                                    static_cast<PrintEstimatedStatistics::ETimeMode>(i));
-        const bool use_junction_deviation = vmax_junction_jd >= 0.0f;
-
-        // calculates block exit feedrate. Junction deviation has no per axis jerk floor, so a move is
-        // free to start from rest.
-        curr.safe_feedrate = use_junction_deviation ? 0.0f : block.feedrate_profile.cruise;
-
-        if (!use_junction_deviation) {
-            for (unsigned char a = X; a <= E; ++a) {
-                float axis_max_jerk = get_axis_max_jerk(static_cast<PrintEstimatedStatistics::ETimeMode>(i), static_cast<Axis>(a));
-                if (curr.abs_axis_feedrate[a] > axis_max_jerk)
-                    curr.safe_feedrate = std::min(curr.safe_feedrate, axis_max_jerk);
-            }
-        }
-
-        block.feedrate_profile.exit = curr.safe_feedrate;
-
-        // calculates block entry feedrate
-        float vmax_junction = use_junction_deviation ? vmax_junction_jd : curr.safe_feedrate;
-        // Orca: the chords of a smooth arc do not meet at jerk limited corners.
-        if (!use_junction_deviation && has_prev_move && m_smooth_arc && !m_smooth_arc->first_chord)
-            vmax_junction = std::min(prev.feedrate, block.feedrate_profile.cruise);
-        else if (!use_junction_deviation && has_prev_move) {
-            bool prev_speed_larger = prev.feedrate > block.feedrate_profile.cruise;
-            float smaller_speed_factor = prev_speed_larger ? (block.feedrate_profile.cruise / prev.feedrate) : (prev.feedrate / block.feedrate_profile.cruise);
-            // Pick the smaller of the nominal speeds. Higher speed shall not be achieved at the junction during coasting.
-            vmax_junction = prev_speed_larger ? block.feedrate_profile.cruise : prev.feedrate;
-
-            float v_factor = 1.0f;
-            bool limited = false;
-
-            for (unsigned char a = X; a <= E; ++a) {
-                // Limit an axis. We have to differentiate coasting from the reversal of an axis movement, or a full stop.
-                if (a == X) {
-                    Vec3f exit_v = prev.feedrate * (prev.exit_direction);
-                    if (prev_speed_larger)
-                        exit_v *= smaller_speed_factor;
-                    Vec3f entry_v = block.feedrate_profile.cruise * (curr.enter_direction);
-                    Vec3f jerk_v = entry_v - exit_v;
-                    jerk_v = Vec3f(abs(jerk_v.x()), abs(jerk_v.y()), abs(jerk_v.z()));
-                    Vec3f max_xyz_jerk_v = get_xyz_max_jerk(static_cast<PrintEstimatedStatistics::ETimeMode>(i));
-
-                    for (size_t i = 0; i < 3; i++)
-                    {
-                        if (jerk_v[i] > max_xyz_jerk_v[i]) {
-                            v_factor *= max_xyz_jerk_v[i] / jerk_v[i];
-                            jerk_v *= v_factor;
-                            limited = true;
-                        }
-                    }
-                }
-                else if (a == Y || a == Z) {
-                    continue;
-                }
-                else {
-                    float v_exit = prev.axis_feedrate[a];
-                    float v_entry = curr.axis_feedrate[a];
-
-                    if (prev_speed_larger)
-                        v_exit *= smaller_speed_factor;
-
-                    if (limited) {
-                        v_exit *= v_factor;
-                        v_entry *= v_factor;
-                    }
-
-                    // Calculate the jerk depending on whether the axis is coasting in the same direction or reversing a direction.
-                    float jerk =
-                        (v_exit > v_entry) ?
-                        (((v_entry > 0.0f) || (v_exit < 0.0f)) ?
-                            // coasting
-                            (v_exit - v_entry) :
-                            // axis reversal
-                            std::max(v_exit, -v_entry)) :
-                        // v_exit <= v_entry
-                        (((v_entry < 0.0f) || (v_exit > 0.0f)) ?
-                            // coasting
-                            (v_entry - v_exit) :
-                            // axis reversal
-                            std::max(-v_exit, v_entry));
-
-
-                    float axis_max_jerk = get_axis_max_jerk(static_cast<PrintEstimatedStatistics::ETimeMode>(i), static_cast<Axis>(a));
-                    if (jerk > axis_max_jerk) {
-                        v_factor *= axis_max_jerk / jerk;
-                        limited = true;
-                    }
-                }
-            }
-
-            if (limited)
-                vmax_junction *= v_factor;
-
-            // Now the transition velocity is known, which maximizes the shared exit / entry velocity while
-            // respecting the jerk factors, it may be possible, that applying separate safe exit / entry velocities will achieve faster prints.
-            float vmax_junction_threshold = vmax_junction * 0.99f;
-
-            // Not coasting. The machine will stop and start the movements anyway, better to start the segment from start.
-            if (prev.safe_feedrate > vmax_junction_threshold && curr.safe_feedrate > vmax_junction_threshold)
-                vmax_junction = curr.safe_feedrate;
-        }
-
-        float v_allowable = max_allowable_speed(-acceleration, curr.safe_feedrate, block.distance);
-        block.feedrate_profile.entry = std::min(vmax_junction, v_allowable);
-
-        block.max_entry_speed = vmax_junction;
-        if (m_flavor == gcfKlipper && has_prev_move) {
-            const TimeBlock& previous = blocks.back();
-            block.max_entry_speed = std::min(block.max_entry_speed,
-                                             std::sqrt(sqr(previous.max_entry_speed) + 2.0f * previous.distance * previous.acceleration));
-            block.max_mcr_entry_speed_sqr = std::min(sqr(block.max_entry_speed), previous.max_mcr_entry_speed_sqr + previous.mcr_delta_v2);
-        }
-        block.flags.nominal_length = (block.feedrate_profile.cruise <= v_allowable);
-        // The planner calculates the trapezoid.
-        block.flags.recalculate = true;
-        block.safe_feedrate = curr.safe_feedrate;
-
-        // updates previous
-        prev = curr;
-
-        blocks.push_back(block);
-        if (m_flavor == gcfKlipper && blocks.size() > 1)
-            machine.klipper_junction_flush -= distance / curr.feedrate;
-    }
-
-    if (m_flavor == gcfKlipper ? m_time_processor.machines[0].klipper_junction_flush <= 0.0f :
-        m_time_processor.machines[0].blocks.size() > TimeProcessor::Planner::refresh_threshold)
-        calculate_time(m_result, TimeProcessor::Planner::queue_size);
+    add_move(delta_pos, type, remaining_internal_g1_lines.value_or(0), false);
 
     const Vec3f plate_offset = {(float) m_x_offset, (float) m_y_offset, 0.0f};
 
@@ -6062,8 +5789,8 @@ void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes
     if (m_seams_detector.is_active()) {
         // check for seam starting vertex
         if (type == EMoveType::Extrude && external_for_seam) {
-            //BBS: m_result.moves.back().position has plate offset, must minus plate offset before calculate the real seam position
-            const Vec3f new_pos = m_result.moves.back().position - m_extruder_offsets[filament_id] - plate_offset;
+            //BBS: m_last_move_position has plate offset, must minus plate offset before calculate the real seam position
+            const Vec3f new_pos = m_last_move_position - m_extruder_offsets[filament_id] - plate_offset;
             if (!m_seams_detector.has_first_vertex()) {
                 m_seams_detector.set_first_vertex(new_pos);
             } else if (m_detect_layer_based_on_tag) {
@@ -6081,8 +5808,8 @@ void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes
             };
 
             const Vec3f curr_pos(m_end_position[X], m_end_position[Y], m_end_position[Z]);
-            //BBS: m_result.moves.back().position has plate offset, must minus plate offset before calculate the real seam position
-            const Vec3f new_pos = m_result.moves.back().position - m_extruder_offsets[filament_id] - plate_offset;
+            //BBS: m_last_move_position has plate offset, must minus plate offset before calculate the real seam position
+            const Vec3f new_pos = m_last_move_position - m_extruder_offsets[filament_id] - plate_offset;
             const std::optional<Vec3f> first_vertex = m_seams_detector.get_first_vertex();
             // the threshold value = 0.0625f == 0.25 * 0.25 is arbitrary, we may find some smarter condition later
 
@@ -6098,7 +5825,7 @@ void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes
     }
     else if (type == EMoveType::Extrude && external_for_seam) {
         m_seams_detector.activate(true);
-        m_seams_detector.set_first_vertex(m_result.moves.back().position - m_extruder_offsets[filament_id] - plate_offset);
+        m_seams_detector.set_first_vertex(m_last_move_position - m_extruder_offsets[filament_id] - plate_offset);
     }
 
     if (type == EMoveType::Extrude)
@@ -6106,7 +5833,7 @@ void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes
 
     // store move
     store_move_vertex(type);
-    m_result.moves.back().overhang_width_ratio = overhang_width_ratio;
+    m_batch->m_moves.back().overhang_width_ratio = overhang_width_ratio;
 }
 
 void GCodeProcessor::process_VG1(const GCodeReader::GCodeLine& line)
@@ -6196,7 +5923,131 @@ void GCodeProcessor::process_VG1(const GCodeReader::GCodeLine& line)
     if (line.has_f())
         m_feedrate = line.f() * MMMIN_TO_MMSEC;
 
-    // time estimate section
+    // The move itself is not saved.
+    add_move(delta_pos, type, 0, true);
+}
+
+void GCodeProcessor::MoveBatch::clear()
+{
+    m_inputs.clear();
+    m_arcs.clear();
+    m_limits.clear();
+    m_moves.clear();
+    m_events.clear();
+    m_masses.clear();
+    m_lead_in_count = 0;
+}
+
+void GCodeProcessor::begin_batch(MoveBatch& batch)
+{
+    batch.clear();
+    for (const MoveBatch::LeadIn& lead_in : m_lead_in) {
+        MoveBatch::MoveInput& input = batch.m_inputs.emplace_back(lead_in.input);
+        input.limits = static_cast<unsigned int>(batch.m_limits.size());
+        batch.m_limits.emplace_back(lead_in.limits);
+        if (lead_in.arc.has_value()) {
+            input.arc = static_cast<int>(batch.m_arcs.size());
+            batch.m_arcs.emplace_back(*lead_in.arc);
+        }
+    }
+    batch.m_lead_in_count = batch.m_inputs.size();
+    m_batch               = &batch;
+    m_limits_changed      = true;
+}
+
+void GCodeProcessor::end_batch()
+{
+    m_lead_in.clear();
+    const std::vector<MoveBatch::MoveInput>& inputs = m_batch->m_inputs;
+    for (size_t i = inputs.size() - std::min(inputs.size(), MoveBatch::LEAD_IN_MOVES); i < inputs.size(); ++i)
+        m_lead_in.push_back({ inputs[i], m_batch->m_limits[inputs[i].limits],
+                              inputs[i].arc < 0 ? std::nullopt : std::make_optional(m_batch->m_arcs[inputs[i].arc]) });
+    m_batch = nullptr;
+}
+
+void GCodeProcessor::defer(std::function<void()> action)
+{
+    m_batch->m_events.push_back({ m_batch->m_inputs.size(), m_batch->m_moves.size(), std::move(action) });
+}
+
+const GCodeProcessor::MoveBatch::Limits& GCodeProcessor::current_limits()
+{
+    std::vector<MoveBatch::Limits>& all = m_batch->m_limits;
+    if (!m_limits_changed)
+        return all.back();
+    m_limits_changed = false;
+
+    MoveBatch::Limits limits;
+    limits.flavor = m_flavor;
+    const MachineEnvelopeConfig& envelope = m_time_processor.machine_limits;
+    for (size_t i = 0; i < limits.modes.size(); ++i) {
+        const auto                      mode    = static_cast<PrintEstimatedStatistics::ETimeMode>(i);
+        const TimeMachine&              machine = m_time_processor.machines[i];
+        MoveBatch::ModeLimits&          out     = limits.modes[i];
+        constexpr float                 none    = std::numeric_limits<float>::lowest();
+        out.min_extruding_rate   = envelope.machine_min_extruding_rate.empty() ? none : get_option_value(envelope.machine_min_extruding_rate, i);
+        out.min_travel_rate      = envelope.machine_min_travel_rate.empty() ? none : get_option_value(envelope.machine_min_travel_rate, i);
+        for (unsigned char a = X; a <= E; ++a) {
+            out.max_feedrate[a]     = get_axis_max_feedrate(mode, static_cast<Axis>(a), m_machine_config_idx);
+            out.max_acceleration[a] = get_axis_max_acceleration(mode, static_cast<Axis>(a), m_machine_config_idx);
+            out.max_jerk[a]         = get_axis_max_jerk(mode, static_cast<Axis>(a));
+        }
+        out.junction_deviation   = get_junction_deviation(mode);
+        out.acceleration         = machine.acceleration;
+        out.retract_acceleration = machine.retract_acceleration;
+        out.travel_acceleration  = machine.travel_acceleration;
+        out.extrude_factor       = machine.extrude_factor_override_percentage;
+        out.cruise_acceleration  = machine.requested_accel_to_decel >= 0.0f ?
+            std::min(machine.acceleration, machine.requested_accel_to_decel) :
+            machine.acceleration * (1.0f - machine.minimum_cruise_ratio);
+    }
+    if (all.empty() || all.back().flavor != limits.flavor || all.back().modes != limits.modes)
+        all.emplace_back(limits);
+    return all.back();
+}
+
+void GCodeProcessor::add_move(const AxisCoords& delta_pos, EMoveType type, unsigned int remaining_internal_g1_lines, bool is_virtual)
+{
+    current_limits();
+    MoveBatch::MoveInput& input = m_batch->m_inputs.emplace_back();
+    input.delta_pos = delta_pos;
+    input.feedrate = m_feedrate;
+    input.type = type;
+    // stamp the current SKIPPABLE type onto the block. Stamped stTimelapse inside the fleet-wide
+    // time_lapse_gcode regions; byte-inert because nothing reads the stamp until the injector
+    // consumes it.
+    input.skippable_type = m_skippable_type;
+    //BBS: don't calculate travel time into extrusion path, except travel inside start and end gcode.
+    input.role = (type != EMoveType::Travel || m_extrusion_role == erCustom) ? m_extrusion_role : erNone;
+    input.g1_line_id = m_g1_line_id;
+    input.remaining_internal_g1_lines = remaining_internal_g1_lines;
+    input.layer_id = std::max<unsigned int>(1, m_layer_id);
+    input.prepare_stage = m_processing_start_custom_gcode;
+    input.is_virtual = is_virtual;
+    input.has_previous = m_queued_blocks > 0;
+    input.limits = static_cast<unsigned int>(m_batch->m_limits.size() - 1);
+    input.moves_before = m_batch->m_moves.size();
+    if (m_smooth_arc) {
+        input.arc = static_cast<int>(m_batch->m_arcs.size());
+        m_batch->m_arcs.emplace_back(*m_smooth_arc);
+    }
+
+    // Follows the size of the queue as plan_batch() fills and empties it. A Klipper queue keeps at least one block.
+    ++m_queued_blocks;
+    if (!is_virtual && m_flavor != gcfKlipper && m_queued_blocks > TimeProcessor::Planner::refresh_threshold)
+        m_queued_blocks = TimeProcessor::Planner::queue_size;
+}
+
+GCodeProcessor::TimeMachine::State GCodeProcessor::calculate_block(const MoveBatch& batch, const MoveBatch::MoveInput& move, size_t mode,
+                                                                   const TimeMachine::State& prev, const TimeBlock& prev_block, TimeBlock& block)
+{
+    const MoveBatch::ModeLimits& limits = batch.m_limits[move.limits].modes[mode];
+    const GCodeFlavor            flavor = batch.m_limits[move.limits].flavor;
+    // A virtual move is planned alike for every firmware.
+    const bool                   klipper = flavor == gcfKlipper && !move.is_virtual;
+    const SmoothArc*             arc = move.arc < 0 ? nullptr : &batch.m_arcs[move.arc];
+    const AxisCoords&            delta_pos = move.delta_pos;
+
     auto move_length = [](const AxisCoords& delta_pos) {
         float sq_xyz_length = sqr(delta_pos[X]) + sqr(delta_pos[Y]) + sqr(delta_pos[Z]);
         return (sq_xyz_length > 0.0f) ? std::sqrt(sq_xyz_length) : std::abs(delta_pos[E]);
@@ -6210,230 +6061,342 @@ void GCodeProcessor::process_VG1(const GCodeReader::GCodeLine& line)
     assert(distance != 0.0f);
     float inv_distance = 1.0f / distance;
 
-    for (size_t i = 0; i < static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Count); ++i) {
-        TimeMachine& machine = m_time_processor.machines[i];
-        if (!machine.enabled)
-            continue;
+    TimeMachine::State curr;
+    block = TimeBlock();
 
-        TimeMachine::State& curr = machine.curr;
-        TimeMachine::State& prev = machine.prev;
-        std::vector<TimeBlock>& blocks = machine.blocks;
+    curr.feedrate = (delta_pos[E] == 0.0f) ?
+        std::max(move.feedrate, limits.min_travel_rate) :
+        std::max(move.feedrate, limits.min_extruding_rate);
 
-        curr.feedrate = (delta_pos[E] == 0.0f) ?
-            minimum_travel_feedrate(static_cast<PrintEstimatedStatistics::ETimeMode>(i), m_feedrate) :
-            minimum_feedrate(static_cast<PrintEstimatedStatistics::ETimeMode>(i), m_feedrate);
+    //BBS: calculeta enter and exit direction
+    curr.enter_direction = { static_cast<float>(delta_pos[X]), static_cast<float>(delta_pos[Y]), static_cast<float>(delta_pos[Z]) };
+    float norm = curr.enter_direction.norm();
+    if (!is_extrusion_only_move(delta_pos))
+        curr.enter_direction = curr.enter_direction / norm;
+    curr.exit_direction = curr.enter_direction;
+    // Orca: a smooth arc meets the moves around it along its tangents, not along its end chords.
+    if (arc) {
+        if (arc->first_chord)
+            curr.enter_direction = arc->start_tangent;
+        if (arc->last_chord)
+            curr.exit_direction = arc->end_tangent;
+    }
+    curr.jd_unit_vec = Vec4f(static_cast<float>(delta_pos[X]),
+                             static_cast<float>(delta_pos[Y]),
+                             static_cast<float>(delta_pos[Z]),
+                             static_cast<float>(delta_pos[E])).normalized();
 
-        //BBS: calculeta enter and exit direction
-        curr.enter_direction = { static_cast<float>(delta_pos[X]), static_cast<float>(delta_pos[Y]), static_cast<float>(delta_pos[Z]) };
-        float norm = curr.enter_direction.norm();
-        if (!is_extrusion_only_move(delta_pos))
-            curr.enter_direction = curr.enter_direction / norm;
-        curr.exit_direction = curr.enter_direction;
-        curr.jd_unit_vec = Vec4f(static_cast<float>(delta_pos[X]),
-                                 static_cast<float>(delta_pos[Y]),
-                                 static_cast<float>(delta_pos[Z]),
-                                 static_cast<float>(delta_pos[E])).normalized();
+    block.move_type = move.type;
+    block.role = move.role;
+    block.skippable_type = move.skippable_type;
+    block.distance = distance;
+    block.g1_line_id = move.g1_line_id;
+    block.remaining_internal_g1_lines = move.remaining_internal_g1_lines;
+    block.layer_id = move.layer_id;
+    block.flags.prepare_stage = move.prepare_stage;
 
-        TimeBlock block;
-        block.move_type = type;
-        // stamp the current SKIPPABLE type onto the block. Stamped stTimelapse inside the fleet-wide
-        // time_lapse_gcode regions; byte-inert because nothing reads the stamp until the injector
-        // consumes it.
-        block.skippable_type = m_skippable_type;
-        //BBS: don't calculate travel time into extrusion path, except travel inside start and end gcode.
-        block.role = (type != EMoveType::Travel || m_extrusion_role == erCustom) ? m_extrusion_role : erNone;
-        block.distance = distance;
-        block.g1_line_id = m_g1_line_id;
-        block.layer_id = std::max<unsigned int>(1, m_layer_id);
-        block.flags.prepare_stage = m_processing_start_custom_gcode;
-
-        //BBS: limite the cruise according to centripetal acceleration
-        //Only need to handle when both prev and curr segment has movement in x-y plane
-        if ((prev.exit_direction(0) != 0.0f || prev.exit_direction(1) != 0.0f) &&
-            (curr.enter_direction(0) != 0.0f || curr.enter_direction(1) != 0.0f)) {
-            Vec3f v1 = prev.exit_direction;
-            v1(2, 0) = 0.0f;
-            v1.normalize();
-            Vec3f v2 = curr.enter_direction;
-            v2(2, 0) = 0.0f;
-            v2.normalize();
-            float norm_diff = (v2 - v1).norm();
-            //BBS: don't need to consider limitation of centripetal acceleration
-            //when angle changing is larger than 28.96 degree or two lines are almost collinear.
-            //Attention!!! these two value must be same with MC side.
-            if (norm_diff < 0.5f && norm_diff > 0.00001f) {
-                //BBS: calculate angle
-                float dot = v1(0) * v2(0) + v1(1) * v2(1);
-                float cross = v1(0) * v2(1) - v1(1) * v2(0);
-                float angle = float(atan2(double(cross), double(dot)));
-                float sin_theta_2 = sqrt((1.0f - cos(angle)) * 0.5f);
-                float r = sqrt(sqr(delta_pos[X]) + sqr(delta_pos[Y])) * 0.5 / sin_theta_2;
-                float acc = get_acceleration(static_cast<PrintEstimatedStatistics::ETimeMode>(i));
-                curr.feedrate = std::min(curr.feedrate, sqrt(acc * r));
-            }
+    //BBS: limite the cruise according to centripetal acceleration
+    //Only need to handle when both prev and curr segment has movement in x-y plane
+    // Orca: a smooth arc takes its own radius. The estimate below would read the turn from the previous
+    // move into the arc's first chord as its curvature.
+    if (arc)
+        curr.feedrate = std::min(curr.feedrate, std::sqrt(limits.acceleration * arc->radius));
+    else if (!klipper && (prev.exit_direction(0) != 0.0f || prev.exit_direction(1) != 0.0f) &&
+        (curr.enter_direction(0) != 0.0f || curr.enter_direction(1) != 0.0f)) {
+        Vec3f v1 = prev.exit_direction;
+        v1(2, 0) = 0.0f;
+        v1.normalize();
+        Vec3f v2 = curr.enter_direction;
+        v2(2, 0) = 0.0f;
+        v2.normalize();
+        float norm_diff = (v2 - v1).norm();
+        //BBS: don't need to consider limitation of centripetal acceleration
+        //when angle changing is larger than 28.96 degree or two lines are almost collinear.
+        //Attention!!! these two value must be same with MC side.
+        if (norm_diff < 0.5f && norm_diff > 0.00001f) {
+            //BBS: calculate angle
+            float dot = v1(0) * v2(0) + v1(1) * v2(1);
+            float cross = v1(0) * v2(1) - v1(1) * v2(0);
+            float angle = float(atan2(double(cross), double(dot)));
+            float sin_theta_2 = sqrt((1.0f - cos(angle)) * 0.5f);
+            float r = sqrt(sqr(delta_pos[X]) + sqr(delta_pos[Y])) * 0.5 / sin_theta_2;
+            float acc = limits.acceleration;
+            curr.feedrate = std::min(curr.feedrate, sqrt(acc * r));
         }
+    }
 
-        // calculates block cruise feedrate
-        float min_feedrate_factor = 1.0f;
+    if (klipper && !is_extrusion_only_move(delta_pos)) {
+        const float max_velocity = limits.max_feedrate[X];
+        if (max_velocity > 0.0f)
+            curr.feedrate = std::min(curr.feedrate, max_velocity);
+    }
+    // Klipper applies E limits to retractions and moves without XY motion,
+    // not to positive extrusion along a printing path.
+    const bool limit_extruder = !klipper || delta_pos[E] < 0.0 ||
+                                (delta_pos[X] == 0.0 && delta_pos[Y] == 0.0);
+    // calculates block cruise feedrate
+    float min_feedrate_factor = 1.0f;
+    for (unsigned char a = X; a <= E; ++a) {
+        curr.axis_feedrate[a] = curr.feedrate * delta_pos[a] * inv_distance;
+        if (a == E)
+            curr.axis_feedrate[a] *= limits.extrude_factor;
+
+        curr.abs_axis_feedrate[a] = std::abs(curr.axis_feedrate[a]);
+        if (curr.abs_axis_feedrate[a] != 0.0f && (a != E || limit_extruder) &&
+            (!klipper || a == Z || a == E)) {
+            float axis_max_feedrate = limits.max_feedrate[a];
+            if (axis_max_feedrate != 0.0f) min_feedrate_factor = std::min<float>(min_feedrate_factor, axis_max_feedrate / curr.abs_axis_feedrate[a]);
+        }
+    }
+    //BBS: update curr.feedrate
+    curr.feedrate *= min_feedrate_factor;
+    block.feedrate_profile.cruise = curr.feedrate;
+
+    if (min_feedrate_factor < 1.0f) {
         for (unsigned char a = X; a <= E; ++a) {
-            curr.axis_feedrate[a] = curr.feedrate * delta_pos[a] * inv_distance;
-            if (a == E)
-                curr.axis_feedrate[a] *= machine.extrude_factor_override_percentage;
-
-            curr.abs_axis_feedrate[a] = std::abs(curr.axis_feedrate[a]);
-            if (curr.abs_axis_feedrate[a] != 0.0f) {
-                float axis_max_feedrate = get_axis_max_feedrate(static_cast<PrintEstimatedStatistics::ETimeMode>(i), static_cast<Axis>(a), m_machine_config_idx);
-                if (axis_max_feedrate != 0.0f) min_feedrate_factor = std::min<float>(min_feedrate_factor, axis_max_feedrate / curr.abs_axis_feedrate[a]);
-            }
+            curr.axis_feedrate[a] *= min_feedrate_factor;
+            curr.abs_axis_feedrate[a] *= min_feedrate_factor;
         }
-        //BBS: update curr.feedrate
-        curr.feedrate *= min_feedrate_factor;
-        block.feedrate_profile.cruise = curr.feedrate;
+    }
 
-        if (min_feedrate_factor < 1.0f) {
-            for (unsigned char a = X; a <= E; ++a) {
-                curr.axis_feedrate[a] *= min_feedrate_factor;
-                curr.abs_axis_feedrate[a] *= min_feedrate_factor;
-            }
-        }
-
-        // calculates block acceleration
-        float acceleration =
-            (type == EMoveType::Travel) ? get_travel_acceleration(static_cast<PrintEstimatedStatistics::ETimeMode>(i)) :
+    // calculates block acceleration
+    float acceleration;
+    if (klipper && is_extrusion_only_move(delta_pos)) {
+        // Klipper's max_extrude_only_accel. machine_max_acceleration_e is optional and some
+        // shipped profiles leave it at 0, so keep the non-zero retract fallback.
+        acceleration = limits.max_acceleration[E];
+        if (acceleration <= 0.0f)
+            acceleration = limits.retract_acceleration;
+    } else
+        acceleration =
+            (klipper) ? limits.acceleration :
+            (move.type == EMoveType::Travel) ? limits.travel_acceleration :
             (is_extrusion_only_move(delta_pos) ?
-                get_retract_acceleration(static_cast<PrintEstimatedStatistics::ETimeMode>(i)) :
-                get_acceleration(static_cast<PrintEstimatedStatistics::ETimeMode>(i)));
+                limits.retract_acceleration :
+                limits.acceleration);
 
-        //BBS
+    //BBS
+    for (unsigned char a = X; a <= E; ++a) {
+        if ((a == E && !limit_extruder) || (klipper && (a == X || a == Y)))
+            continue;
+        float axis_max_acceleration = limits.max_acceleration[a];
+        // An unset (0) limit means "no limit", as in the feedrate loop above. Only the Klipper
+        // planner divides by the block acceleration, so leave the Marlin path as it was.
+        if (klipper && axis_max_acceleration <= 0.0f)
+            continue;
+        if (acceleration * std::abs(delta_pos[a]) * inv_distance > axis_max_acceleration)
+            acceleration = axis_max_acceleration / (std::abs(delta_pos[a]) * inv_distance);
+    }
+
+    block.acceleration = acceleration;
+    if (klipper) {
+        block.junction_deviation = limits.junction_deviation;
+        block.mcr_delta_v2 = 2.0f * distance * std::min(acceleration, limits.cruise_acceleration);
+    }
+
+    static const float PREVIOUS_FEEDRATE_THRESHOLD = 0.0001f;
+    const bool has_prev_move = move.has_previous && prev.feedrate > PREVIOUS_FEEDRATE_THRESHOLD;
+
+    // Orca: junction deviation where the firmware uses it (Klipper always, Marlin 2 with M205 J).
+    // Negative leaves the classic jerk path below unchanged.
+    const float vmax_junction_jd = calc_vmax_junction_deviation(block, prev_block, prev, curr, has_prev_move, limits, flavor);
+    const bool use_junction_deviation = vmax_junction_jd >= 0.0f;
+
+    // calculates block exit feedrate. Junction deviation has no per axis jerk floor, so a move is
+    // free to start from rest.
+    curr.safe_feedrate = use_junction_deviation ? 0.0f : block.feedrate_profile.cruise;
+
+    if (!use_junction_deviation) {
         for (unsigned char a = X; a <= E; ++a) {
-            float axis_max_acceleration = get_axis_max_acceleration(static_cast<PrintEstimatedStatistics::ETimeMode>(i), static_cast<Axis>(a), m_machine_config_idx);
-            if (acceleration * std::abs(delta_pos[a]) * inv_distance > axis_max_acceleration)
-                acceleration = axis_max_acceleration / (std::abs(delta_pos[a]) * inv_distance);
+            float axis_max_jerk = limits.max_jerk[a];
+            if (curr.abs_axis_feedrate[a] > axis_max_jerk)
+                curr.safe_feedrate = std::min(curr.safe_feedrate, axis_max_jerk);
         }
+    }
 
-        block.acceleration = acceleration;
+    block.feedrate_profile.exit = curr.safe_feedrate;
 
-        static const float PREVIOUS_FEEDRATE_THRESHOLD = 0.0001f;
-        const bool has_prev_move = !blocks.empty() && prev.feedrate > PREVIOUS_FEEDRATE_THRESHOLD;
+    // calculates block entry feedrate
+    float vmax_junction = use_junction_deviation ? vmax_junction_jd : curr.safe_feedrate;
+    // Orca: the chords of a smooth arc do not meet at jerk limited corners.
+    if (!use_junction_deviation && has_prev_move && arc && !arc->first_chord)
+        vmax_junction = std::min(prev.feedrate, block.feedrate_profile.cruise);
+    else if (!use_junction_deviation && has_prev_move) {
+        bool prev_speed_larger = prev.feedrate > block.feedrate_profile.cruise;
+        float smaller_speed_factor = prev_speed_larger ? (block.feedrate_profile.cruise / prev.feedrate) : (prev.feedrate / block.feedrate_profile.cruise);
+        // Pick the smaller of the nominal speeds. Higher speed shall not be achieved at the junction during coasting.
+        vmax_junction = prev_speed_larger ? block.feedrate_profile.cruise : prev.feedrate;
 
-        // Orca: junction deviation where the firmware uses it (Klipper always, Marlin 2 with M205 J).
-        // Negative leaves the classic jerk path below unchanged.
-        const float vmax_junction_jd = calc_vmax_junction_deviation(block, prev, curr, has_prev_move,
-                                                                    static_cast<PrintEstimatedStatistics::ETimeMode>(i));
-        const bool use_junction_deviation = vmax_junction_jd >= 0.0f;
+        float v_factor = 1.0f;
+        bool limited = false;
 
-        // calculates block exit feedrate. Junction deviation has no per axis jerk floor, so a move is
-        // free to start from rest.
-        curr.safe_feedrate = use_junction_deviation ? 0.0f : block.feedrate_profile.cruise;
+        for (unsigned char a = X; a <= E; ++a) {
+            // Limit an axis. We have to differentiate coasting from the reversal of an axis movement, or a full stop.
+            if (a == X) {
+                Vec3f exit_v = prev.feedrate * (prev.exit_direction);
+                if (prev_speed_larger)
+                    exit_v *= smaller_speed_factor;
+                Vec3f entry_v = block.feedrate_profile.cruise * (curr.enter_direction);
+                Vec3f jerk_v = entry_v - exit_v;
+                jerk_v = Vec3f(abs(jerk_v.x()), abs(jerk_v.y()), abs(jerk_v.z()));
+                Vec3f max_xyz_jerk_v = Vec3f(limits.max_jerk[X], limits.max_jerk[Y], limits.max_jerk[Z]);
 
-        if (!use_junction_deviation) {
-            for (unsigned char a = X; a <= E; ++a) {
-                float axis_max_jerk = get_axis_max_jerk(static_cast<PrintEstimatedStatistics::ETimeMode>(i), static_cast<Axis>(a));
-                if (curr.abs_axis_feedrate[a] > axis_max_jerk)
-                    curr.safe_feedrate = std::min(curr.safe_feedrate, axis_max_jerk);
-            }
-        }
-
-        block.feedrate_profile.exit = curr.safe_feedrate;
-
-        // calculates block entry feedrate
-        float vmax_junction = use_junction_deviation ? vmax_junction_jd : curr.safe_feedrate;
-        if (!use_junction_deviation && has_prev_move) {
-            bool prev_speed_larger = prev.feedrate > block.feedrate_profile.cruise;
-            float smaller_speed_factor = prev_speed_larger ? (block.feedrate_profile.cruise / prev.feedrate) : (prev.feedrate / block.feedrate_profile.cruise);
-            // Pick the smaller of the nominal speeds. Higher speed shall not be achieved at the junction during coasting.
-            vmax_junction = prev_speed_larger ? block.feedrate_profile.cruise : prev.feedrate;
-
-            float v_factor = 1.0f;
-            bool limited = false;
-
-            for (unsigned char a = X; a <= E; ++a) {
-                // Limit an axis. We have to differentiate coasting from the reversal of an axis movement, or a full stop.
-                if (a == X) {
-                    Vec3f exit_v = prev.feedrate * (prev.exit_direction);
-                    if (prev_speed_larger)
-                        exit_v *= smaller_speed_factor;
-                    Vec3f entry_v = block.feedrate_profile.cruise * (curr.enter_direction);
-                    Vec3f jerk_v = entry_v - exit_v;
-                    jerk_v = Vec3f(abs(jerk_v.x()), abs(jerk_v.y()), abs(jerk_v.z()));
-                    Vec3f max_xyz_jerk_v = get_xyz_max_jerk(static_cast<PrintEstimatedStatistics::ETimeMode>(i));
-
-                    for (size_t i = 0; i < 3; i++)
-                    {
-                        if (jerk_v[i] > max_xyz_jerk_v[i]) {
-                            v_factor *= max_xyz_jerk_v[i] / jerk_v[i];
-                            jerk_v *= v_factor;
-                            limited = true;
-                        }
-                    }
-                }
-                else if (a == Y || a == Z) {
-                    continue;
-                }
-                else {
-                    float v_exit = prev.axis_feedrate[a];
-                    float v_entry = curr.axis_feedrate[a];
-
-                    if (prev_speed_larger)
-                        v_exit *= smaller_speed_factor;
-
-                    if (limited) {
-                        v_exit *= v_factor;
-                        v_entry *= v_factor;
-                    }
-
-                    // Calculate the jerk depending on whether the axis is coasting in the same direction or reversing a direction.
-                    float jerk =
-                        (v_exit > v_entry) ?
-                        (((v_entry > 0.0f) || (v_exit < 0.0f)) ?
-                            // coasting
-                            (v_exit - v_entry) :
-                            // axis reversal
-                            std::max(v_exit, -v_entry)) :
-                        // v_exit <= v_entry
-                        (((v_entry < 0.0f) || (v_exit > 0.0f)) ?
-                            // coasting
-                            (v_entry - v_exit) :
-                            // axis reversal
-                            std::max(-v_exit, v_entry));
-
-
-                    float axis_max_jerk = get_axis_max_jerk(static_cast<PrintEstimatedStatistics::ETimeMode>(i), static_cast<Axis>(a));
-                    if (jerk > axis_max_jerk) {
-                        v_factor *= axis_max_jerk / jerk;
+                for (size_t i = 0; i < 3; i++)
+                {
+                    if (jerk_v[i] > max_xyz_jerk_v[i]) {
+                        v_factor *= max_xyz_jerk_v[i] / jerk_v[i];
+                        jerk_v *= v_factor;
                         limited = true;
                     }
                 }
             }
+            else if (a == Y || a == Z) {
+                continue;
+            }
+            else {
+                float v_exit = prev.axis_feedrate[a];
+                float v_entry = curr.axis_feedrate[a];
 
-            if (limited)
-                vmax_junction *= v_factor;
+                if (prev_speed_larger)
+                    v_exit *= smaller_speed_factor;
 
-            // Now the transition velocity is known, which maximizes the shared exit / entry velocity while
-            // respecting the jerk factors, it may be possible, that applying separate safe exit / entry velocities will achieve faster prints.
-            float vmax_junction_threshold = vmax_junction * 0.99f;
+                if (limited) {
+                    v_exit *= v_factor;
+                    v_entry *= v_factor;
+                }
 
-            // Not coasting. The machine will stop and start the movements anyway, better to start the segment from start.
-            if (prev.safe_feedrate > vmax_junction_threshold && curr.safe_feedrate > vmax_junction_threshold)
-                vmax_junction = curr.safe_feedrate;
+                // Calculate the jerk depending on whether the axis is coasting in the same direction or reversing a direction.
+                float jerk =
+                    (v_exit > v_entry) ?
+                    (((v_entry > 0.0f) || (v_exit < 0.0f)) ?
+                        // coasting
+                        (v_exit - v_entry) :
+                        // axis reversal
+                        std::max(v_exit, -v_entry)) :
+                    // v_exit <= v_entry
+                    (((v_entry < 0.0f) || (v_exit > 0.0f)) ?
+                        // coasting
+                        (v_entry - v_exit) :
+                        // axis reversal
+                        std::max(-v_exit, v_entry));
+
+
+                float axis_max_jerk = limits.max_jerk[a];
+                if (jerk > axis_max_jerk) {
+                    v_factor *= axis_max_jerk / jerk;
+                    limited = true;
+                }
+            }
         }
 
-        float v_allowable = max_allowable_speed(-acceleration, curr.safe_feedrate, block.distance);
-        block.feedrate_profile.entry = std::min(vmax_junction, v_allowable);
+        if (limited)
+            vmax_junction *= v_factor;
 
-        block.max_entry_speed = vmax_junction;
-        block.flags.nominal_length = (block.feedrate_profile.cruise <= v_allowable);
-        // The planner calculates the trapezoid.
-        block.flags.recalculate = true;
-        block.safe_feedrate = curr.safe_feedrate;
+        // Now the transition velocity is known, which maximizes the shared exit / entry velocity while
+        // respecting the jerk factors, it may be possible, that applying separate safe exit / entry velocities will achieve faster prints.
+        float vmax_junction_threshold = vmax_junction * 0.99f;
 
-        // updates previous
-        prev = curr;
-
-        blocks.push_back(block);
+        // Not coasting. The machine will stop and start the movements anyway, better to start the segment from start.
+        if (prev.safe_feedrate > vmax_junction_threshold && curr.safe_feedrate > vmax_junction_threshold)
+            vmax_junction = curr.safe_feedrate;
     }
 
-    // do not save the move
+    float v_allowable = max_allowable_speed(-acceleration, curr.safe_feedrate, block.distance);
+    block.feedrate_profile.entry = std::min(vmax_junction, v_allowable);
+
+    block.max_entry_speed = vmax_junction;
+    block.flags.joins_previous = klipper && has_prev_move;
+    block.flags.nominal_length = (block.feedrate_profile.cruise <= v_allowable);
+    // The planner calculates the trapezoid.
+    block.flags.recalculate = true;
+    block.safe_feedrate = curr.safe_feedrate;
+    return curr;
+}
+
+void GCodeProcessor::calculate_blocks(MoveBatch& batch, size_t begin, size_t end) const
+{
+    for (size_t mode = 0; mode < batch.m_blocks.size(); ++mode) {
+        if (!m_time_processor.machines[mode].enabled)
+            continue;
+        TimeMachine::State prev;
+        prev.reset();
+        TimeBlock prev_block;
+        for (size_t i = begin - std::min(begin, MoveBatch::LEAD_IN_MOVES); i < end; ++i) {
+            TimeBlock block;
+            prev       = calculate_block(batch, batch.m_inputs[i], mode, prev, prev_block, block);
+            prev_block = block;
+            if (i >= begin)
+                batch.m_blocks[mode][i] = block;
+        }
+    }
+}
+
+void GCodeProcessor::calculate_batch(MoveBatch& batch, bool parallel) const
+{
+    for (size_t mode = 0; mode < batch.m_blocks.size(); ++mode)
+        batch.m_blocks[mode].resize(m_time_processor.machines[mode].enabled ? batch.m_inputs.size() : 0);
+    if (parallel)
+        tbb::parallel_for(tbb::blocked_range<size_t>(batch.m_lead_in_count, batch.m_inputs.size(), 4096),
+            [this, &batch](const tbb::blocked_range<size_t>& range) { calculate_blocks(batch, range.begin(), range.end()); });
+    else
+        calculate_blocks(batch, batch.m_lead_in_count, batch.m_inputs.size());
+}
+
+void GCodeProcessor::plan_batch(const MoveBatch& batch, SpareBlocks* spare_blocks)
+{
+    const ScopeGuard restore([]() { SpareBlocks::current = nullptr; });
+    SpareBlocks::current = spare_blocks;
+
+    size_t     moves_stored = 0;
+    const auto store_moves = [this, &batch, &moves_stored](size_t end) {
+        for (; moves_stored < end; ++moves_stored)
+            m_result.moves.push_back(batch.m_moves[moves_stored]);
+    };
+    size_t     inputs_queued = batch.m_lead_in_count;
+    const auto queue_blocks = [this, &batch, &store_moves, &inputs_queued](size_t end) {
+        const bool klipper = m_flavor == gcfKlipper;
+        for (; inputs_queued < end; ++inputs_queued) {
+            const MoveBatch::MoveInput& input = batch.m_inputs[inputs_queued];
+            store_moves(input.moves_before);
+            for (size_t i = 0; i < batch.m_blocks.size(); ++i) {
+                TimeMachine& machine = m_time_processor.machines[i];
+                if (!machine.enabled)
+                    continue;
+                std::vector<TimeBlock>& blocks = machine.blocks;
+                assert(input.has_previous == !blocks.empty());
+                TimeBlock& block = blocks.emplace_back(batch.m_blocks[i][inputs_queued]);
+                if (input.is_virtual)
+                    continue;
+                block.move_id = static_cast<unsigned int>(m_result.moves.size());
+                if (block.flags.joins_previous) {
+                    const TimeBlock& previous = blocks[blocks.size() - 2];
+                    block.max_entry_speed = std::min(block.max_entry_speed,
+                                                     std::sqrt(sqr(previous.max_entry_speed) + 2.0f * previous.distance * previous.acceleration));
+                    block.max_mcr_entry_speed_sqr = std::min(sqr(block.max_entry_speed), previous.max_mcr_entry_speed_sqr + previous.mcr_delta_v2);
+                }
+                if (klipper && blocks.size() > 1)
+                    machine.klipper_junction_flush -= block.distance / block.feedrate_profile.cruise;
+            }
+            if (!input.is_virtual && (klipper ? m_time_processor.machines[0].klipper_junction_flush <= 0.0f :
+                                                m_time_processor.machines[0].blocks.size() > TimeProcessor::Planner::refresh_threshold))
+                calculate_time(m_result, TimeProcessor::Planner::queue_size);
+        }
+    };
+    for (const MoveBatch::Event& event : batch.m_events) {
+        queue_blocks(event.inputs_before);
+        store_moves(event.moves_before);
+        event.action();
+    }
+    queue_blocks(batch.m_inputs.size());
+    store_moves(batch.m_moves.size());
+}
+
+void GCodeProcessor::finish_batch(bool parallel)
+{
+    end_batch();
+    calculate_batch(m_own_batch, parallel);
+    plan_batch(m_own_batch);
+    add_masses(m_own_batch.masses());
 }
 
 bool GCodeProcessor::has_inline_tag(std::string_view comment, ETags tag)
@@ -6698,8 +6661,7 @@ void GCodeProcessor::process_G2_G3(const GCodeReader::GCodeLine& line, bool cloc
               m_smooth_arc->first_chord = false;
           m_overhang_percentage = fallback;
           // The profile is overhang metadata once it colours an extrusion of this arc that the result keeps.
-          if (!overhang_profile.empty() && !m_result.moves.empty() && m_result.moves.back().gcode_id == m_line_id &&
-              m_result.moves.back().type == EMoveType::Extrude)
+          if (!overhang_profile.empty() && extrusion_of_line() != nullptr)
               m_result.has_overhang_metadata = true;
     };
 
@@ -7471,14 +7433,10 @@ void GCodeProcessor::process_SET_VELOCITY_LIMIT(const GCodeReader::GCodeLine& li
             if (name == "ACCEL" && value > 0.0f)
                 machine.acceleration = machine.travel_acceleration = value;
             else if (name == "MINIMUM_CRUISE_RATIO" && value >= 0.0f && value < 1.0f) {
-                if (machine.klipper_queue_priming && machine.requested_accel_to_decel >= 0.0f)
-                    machine.klipper_junction_flush -= 1.0f;
                 machine.minimum_cruise_ratio = value;
-                machine.requested_accel_to_decel = -1.0f;
+                set_accel_to_decel(machine, -1.0f);
             } else if (name == "ACCEL_TO_DECEL" && value > 0.0f && !has_cruise_ratio) {
-                if (machine.klipper_queue_priming && machine.requested_accel_to_decel < 0.0f)
-                    machine.klipper_junction_flush += 1.0f;
-                machine.requested_accel_to_decel = value;
+                set_accel_to_decel(machine, value);
             } else if (name == "SQUARE_CORNER_VELOCITY" && value >= 0.0f) {
                 set_option_value(m_time_processor.machine_limits.machine_max_jerk_x, i, value);
                 set_option_value(m_time_processor.machine_limits.machine_max_jerk_y, i, value);
@@ -7488,6 +7446,16 @@ void GCodeProcessor::process_SET_VELOCITY_LIMIT(const GCodeReader::GCodeLine& li
             }
         }
     }
+}
+
+void GCodeProcessor::set_accel_to_decel(TimeMachine& machine, float value)
+{
+    machine.requested_accel_to_decel = value;
+    defer([&machine, value]() {
+        if (machine.klipper_queue_priming && (machine.planned_accel_to_decel >= 0.0f) != (value >= 0.0f))
+            machine.klipper_junction_flush += value >= 0.0f ? 1.0f : -1.0f;
+        machine.planned_accel_to_decel = value;
+    });
 }
 
 void GCodeProcessor::process_M221(const GCodeReader::GCodeLine& line)
@@ -7931,25 +7899,12 @@ void GCodeProcessor::process_filament_change(int id, int nozzle_id)
     // delay lands on a Tool_change block (kept out of the per-role feature-time distribution).
     store_move_vertex(EMoveType::Tool_change);
 
-    for (size_t i = 0; i < static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Count); ++i) {
-        TimeMachine& machine = m_time_processor.machines[i];
-        if (!machine.enabled)
-            continue;
-        TimeBlock block;
-        block.move_id             = static_cast<unsigned int>(m_result.moves.size()) - 1;
-        block.move_type           = EMoveType::Tool_change;
-        block.skippable_type      = m_skippable_type;
-        block.layer_id            = std::max<unsigned int>(1, m_layer_id);
-        block.g1_line_id          = m_g1_line_id;
-        block.flags.prepare_stage = m_processing_start_custom_gcode;
-        block.distance            = 0.0f;
-        block.calculate_trapezoid();
-        machine.blocks.push_back(block);
-    }
+    add_tool_change_block();
 
     simulate_st_synchronize(extra_time, EMoveType::Tool_change);
 
     m_machine_config_idx = get_machine_config_idx();
+    m_limits_changed = true;
 }
 
 void GCodeProcessor::process_filament_change(int id)
@@ -8058,35 +8013,51 @@ void GCodeProcessor::process_filament_change(int id)
     // flushes with keep_last_n_blocks == 0; if fewer than two blocks are queued it
     // buffers the delay instead, and this block stays queued to receive it on a
     // later pass.
-    for (size_t i = 0; i < static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Count); ++i) {
-        TimeMachine& machine = m_time_processor.machines[i];
-        if (!machine.enabled)
-            continue;
-        TimeBlock block;
-        block.move_id             = static_cast<unsigned int>(m_result.moves.size()) - 1;
-        block.move_type           = EMoveType::Tool_change;
-        // stamp the current SKIPPABLE type onto the tool-change block (the fleet-wide time_lapse_gcode
-        // regions stamp stTimelapse); byte-inert because nothing reads the stamp until the injector
-        // consumes it.
-        block.skippable_type      = m_skippable_type;
-        block.layer_id            = std::max<unsigned int>(1, m_layer_id);
-        block.g1_line_id          = m_g1_line_id;
-        block.flags.prepare_stage = m_processing_start_custom_gcode;
-        block.distance            = 0.0f;
-        block.calculate_trapezoid();
-        machine.blocks.push_back(block);
-    }
+    add_tool_change_block();
 
     simulate_st_synchronize(extra_time, EMoveType::Tool_change);
 
     m_machine_config_idx = get_machine_config_idx();
+    m_limits_changed = true;
+}
+
+void GCodeProcessor::add_tool_change_block()
+{
+    TimeBlock block;
+    block.move_type           = EMoveType::Tool_change;
+    // stamp the current SKIPPABLE type onto the tool-change block (the fleet-wide time_lapse_gcode
+    // regions stamp stTimelapse); byte-inert because nothing reads the stamp until the injector
+    // consumes it.
+    block.skippable_type      = m_skippable_type;
+    block.layer_id            = std::max<unsigned int>(1, m_layer_id);
+    block.g1_line_id          = m_g1_line_id;
+    block.flags.prepare_stage = m_processing_start_custom_gcode;
+    block.distance            = 0.0f;
+    block.calculate_trapezoid();
+    defer([this, block]() {
+        for (TimeMachine& machine : m_time_processor.machines)
+            if (machine.enabled)
+                machine.blocks.emplace_back(block).move_id = static_cast<unsigned int>(m_result.moves.size()) - 1;
+    });
+    ++m_queued_blocks;
+}
+
+void GCodeProcessor::correct_last_custom_gcode()
+{
+    m_custom_gcode_to_correct = m_result.custom_gcode_per_print_z.size() - 1;
+    defer([this]() { m_options_z_corrector.set(); });
+}
+
+GCodeProcessorResult::MoveVertex* GCodeProcessor::extrusion_of_line()
+{
+    std::vector<GCodeProcessorResult::MoveVertex>& moves = m_batch->m_moves;
+    return !moves.empty() && moves.back().gcode_id == m_line_id && moves.back().type == EMoveType::Extrude ? &moves.back() : nullptr;
 }
 
 void GCodeProcessor::store_move_vertex(EMoveType type, EMovePathType path_type, bool internal_only)
 {
     int filament_id = get_filament_id();
     const auto normal_mode = PrintEstimatedStatistics::ETimeMode::Normal;
-    const size_t normal_mode_id = static_cast<size_t>(normal_mode);
     const float delta_x = std::abs(m_end_position[X] - m_start_position[X]);
     const float delta_y = std::abs(m_end_position[Y] - m_start_position[Y]);
     const float delta_z = std::abs(m_end_position[Z] - m_start_position[Z]);
@@ -8099,10 +8070,10 @@ void GCodeProcessor::store_move_vertex(EMoveType type, EMovePathType path_type, 
         (type == EMoveType::Travel) ? get_travel_acceleration(normal_mode) :
         ((type == EMoveType::Retract || type == EMoveType::Unretract) ? get_retract_acceleration(normal_mode) :
                                                                     get_acceleration(normal_mode));
-    const float junction_deviation = get_option_value(m_time_processor.machine_limits.machine_max_junction_deviation, normal_mode_id);
-    const bool use_jd_jerk = (m_flavor == gcfMarlinFirmware && junction_deviation > 0.0f);
-    const auto axis_jerk_for_preview = [this, use_jd_jerk, move_acceleration](Axis axis) {
-        return use_jd_jerk ? get_axis_max_jerk_with_jd(normal_mode, axis, move_acceleration) : get_axis_max_jerk(normal_mode, axis);
+    const MoveBatch::ModeLimits& limits = current_limits().modes[static_cast<size_t>(normal_mode)];
+    const bool use_jd_jerk = (m_flavor == gcfMarlinFirmware && limits.junction_deviation > 0.0f);
+    const auto axis_jerk_for_preview = [this, use_jd_jerk, move_acceleration, &limits](Axis axis) {
+        return use_jd_jerk ? get_axis_max_jerk_with_jd(normal_mode, axis, move_acceleration) : limits.max_jerk[axis];
     };
     const float jerk_x = axis_jerk_for_preview(X);
     const float jerk_y = axis_jerk_for_preview(Y);
@@ -8141,7 +8112,7 @@ void GCodeProcessor::store_move_vertex(EMoveType type, EMovePathType path_type, 
         ? m_first_layer_height
         : m_end_position[Z] - m_z_offset;
 
-    m_result.moves.push_back({
+    m_batch->m_moves.push_back({
         m_last_line_id,
         type,
         m_extrusion_role,
@@ -8174,19 +8145,19 @@ void GCodeProcessor::store_move_vertex(EMoveType type, EMovePathType path_type, 
         measures_overhang(m_extrusion_role) ? m_overhang_percentage : NO_OVERHANG_PERCENTAGE
     });
 
+    m_last_move_position = m_batch->m_moves.back().position;
+
     if (type == EMoveType::Seam) {
         m_seams_count++;
     }
 
     // stores stop time placeholders for later use
     if (type == EMoveType::Color_change || type == EMoveType::Pause_Print) {
-        for (size_t i = 0; i < static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Count); ++i) {
-            TimeMachine& machine = m_time_processor.machines[i];
-            if (!machine.enabled)
-                continue;
-
-            machine.stop_times.push_back({ m_g1_line_id, 0.0f });
-        }
+        defer([this, g1_line_id = m_g1_line_id]() {
+            for (TimeMachine& machine : m_time_processor.machines)
+                if (machine.enabled)
+                    machine.stop_times.push_back({ g1_line_id, 0.0f });
+        });
     }
 }
 
@@ -8235,10 +8206,7 @@ void GCodeProcessor::store_mass(int filament_id, float volume)
     extrusion.height = m_height;
     extrusion.role   = role;
     extrusion.layer  = std::max<unsigned int>(1, m_layer_id) - 1;
-    if (m_pending_masses != nullptr)
-        m_pending_masses->emplace_back(extrusion);
-    else
-        add_mass(extrusion);
+    m_batch->m_masses.emplace_back(extrusion);
 }
 
 void GCodeProcessor::add_mass(const ExtrusionMass& extrusion)
@@ -8328,22 +8296,6 @@ void GCodeProcessor::set_skippable_type(const std::string_view type)
     }
 }
 
-float GCodeProcessor::minimum_feedrate(PrintEstimatedStatistics::ETimeMode mode, float feedrate) const
-{
-    if (m_time_processor.machine_limits.machine_min_extruding_rate.empty())
-        return feedrate;
-
-    return std::max(feedrate, get_option_value(m_time_processor.machine_limits.machine_min_extruding_rate, static_cast<size_t>(mode)));
-}
-
-float GCodeProcessor::minimum_travel_feedrate(PrintEstimatedStatistics::ETimeMode mode, float feedrate) const
-{
-    if (m_time_processor.machine_limits.machine_min_travel_rate.empty())
-        return feedrate;
-
-    return std::max(feedrate, get_option_value(m_time_processor.machine_limits.machine_min_travel_rate, static_cast<size_t>(mode)));
-}
-
 // Machine slot of the nozzle currently mounted in the active extruder. Slot 0 (the historical
 // single-slot read) whenever there is no grouping context (bare g-code import), no active
 // extruder yet, or the nozzle/extruder is unknown to the recorder.
@@ -8428,7 +8380,7 @@ float GCodeProcessor::get_axis_max_jerk_with_jd(PrintEstimatedStatistics::ETimeM
     return get_axis_max_jerk_with_jd(mode, axis, get_acceleration(mode));
 }
 
-float GCodeProcessor::get_junction_deviation(PrintEstimatedStatistics::ETimeMode mode, float acceleration) const
+float GCodeProcessor::get_junction_deviation(PrintEstimatedStatistics::ETimeMode mode) const
 {
     const size_t id = static_cast<size_t>(mode);
 
@@ -8437,7 +8389,7 @@ float GCodeProcessor::get_junction_deviation(PrintEstimatedStatistics::ETimeMode
     if (m_flavor == gcfKlipper) {
         // machine_max_jerk_x holds the square corner velocity; process_SET_VELOCITY_LIMIT() writes it.
         const float scv = get_option_value(m_time_processor.machine_limits.machine_max_jerk_x, id);
-        acceleration = m_time_processor.machines[id].acceleration;
+        const float acceleration = m_time_processor.machines[id].acceleration;
         if (scv <= 0.0f || acceleration <= 0.0f)
             return 0.0f;
         return sqr(scv) * (std::sqrt(2.0f) - 1.0f) / acceleration;
@@ -8451,13 +8403,13 @@ float GCodeProcessor::get_junction_deviation(PrintEstimatedStatistics::ETimeMode
 }
 
 float GCodeProcessor::calc_junction_acceleration(const TimeBlock& block, const Vec4f& junction_unit_vec,
-                                                 PrintEstimatedStatistics::ETimeMode mode) const
+                                                 const MoveBatch::ModeLimits& limits)
 {
     float junction_acceleration = block.acceleration;
     for (unsigned char a = X; a <= E; ++a) {
         if (junction_unit_vec[a] == 0.0f)
             continue;
-        const float axis_max_acceleration = get_axis_max_acceleration(mode, static_cast<Axis>(a), m_machine_config_idx);
+        const float axis_max_acceleration = limits.max_acceleration[a];
         if (axis_max_acceleration > 0.0f)
             junction_acceleration = std::min(junction_acceleration, std::abs(axis_max_acceleration / junction_unit_vec[a]));
     }
@@ -8465,14 +8417,13 @@ float GCodeProcessor::calc_junction_acceleration(const TimeBlock& block, const V
 }
 
 // Ported from PrusaSlicer (src/libslic3r/GCode/GCodeProcessor.cpp).
-float GCodeProcessor::calc_vmax_junction_deviation(const TimeBlock& block, const TimeMachine::State& prev,
-                                                   const TimeMachine::State& curr, bool has_prev_move,
-                                                   PrintEstimatedStatistics::ETimeMode mode) const
+float GCodeProcessor::calc_vmax_junction_deviation(const TimeBlock& block, const TimeBlock& previous,
+                                                   const TimeMachine::State& prev, const TimeMachine::State& curr,
+                                                   bool has_prev_move, const MoveBatch::ModeLimits& limits, GCodeFlavor flavor)
 {
-    if (m_flavor == gcfKlipper) {
+    if (flavor == gcfKlipper) {
         if (!has_prev_move || curr.enter_direction.isZero() || prev.exit_direction.isZero())
             return 0.0f;
-        const TimeBlock& previous = m_time_processor.machines[static_cast<size_t>(mode)].blocks.back();
         double limit = std::min(sqr(double(block.feedrate_profile.cruise)), sqr(double(prev.feedrate)));
         const double extrude_ratio_change = std::abs(curr.axis_feedrate[E] / curr.feedrate -
                                                    prev.axis_feedrate[E] / prev.feedrate);
@@ -8499,7 +8450,7 @@ float GCodeProcessor::calc_vmax_junction_deviation(const TimeBlock& block, const
         }
         return std::sqrt(limit);
     }
-    const float junction_deviation = get_junction_deviation(mode, block.acceleration);
+    const float junction_deviation = limits.junction_deviation;
     if (junction_deviation <= 0.0f)
         return -1.0f; // classic jerk machine, the caller keeps its own computation
     if (!has_prev_move)
@@ -8518,7 +8469,7 @@ float GCodeProcessor::calc_vmax_junction_deviation(const TimeBlock& block, const
     const float junction_vec_norm = junction_vec.norm();
     const Vec4f junction_unit_vec = (junction_vec_norm > 0.0f) ? Vec4f(junction_vec / junction_vec_norm)
                                                                : Vec4f(0.0f, 0.0f, 0.0f, 0.0f);
-    const float junction_acceleration = calc_junction_acceleration(block, junction_unit_vec, mode);
+    const float junction_acceleration = calc_junction_acceleration(block, junction_unit_vec, limits);
 
     float vmax_junction_sqr = (junction_acceleration * junction_deviation * sin_theta_d2) / (1.0f - sin_theta_d2);
 
@@ -8556,32 +8507,6 @@ float GCodeProcessor::get_axis_max_jerk(PrintEstimatedStatistics::ETimeMode mode
     case E: { return get_option_value(m_time_processor.machine_limits.machine_max_jerk_e, id); }
     default: { return 0.0f; }
     }
-}
-
-Vec3f GCodeProcessor::get_xyz_max_jerk(PrintEstimatedStatistics::ETimeMode mode) const
-{
-    // Default values from config
-    const size_t id = static_cast<size_t>(mode);
-    float jx = 0.0f;
-    float jy = 0.0f;
-    float jz = 0.0f;
-    const float jd = get_option_value(m_time_processor.machine_limits.machine_max_junction_deviation, id);
-
-    // Classic Jerk: Junction Deviation is only supported by Marlin firmware when using a JD value grater than 0.
-    if (m_flavor != gcfMarlinFirmware || jd <= 0.0f)
-    {
-        jx = get_option_value(m_time_processor.machine_limits.machine_max_jerk_x, id);
-        jy = get_option_value(m_time_processor.machine_limits.machine_max_jerk_y, id);
-        jz = get_option_value(m_time_processor.machine_limits.machine_max_jerk_z, id);
-    }
-    else
-    {
-        jx = get_axis_max_jerk_with_jd(mode, X);
-        jy = get_axis_max_jerk_with_jd(mode, Y);
-        jz = get_axis_max_jerk_with_jd(mode, Z);
-    }
-
-    return Vec3f(jx, jy, jz);
 }
 
 float GCodeProcessor::get_retract_acceleration(PrintEstimatedStatistics::ETimeMode mode) const
@@ -8664,18 +8589,19 @@ void GCodeProcessor::process_custom_gcode_time(CustomGCode::Type code)
     //FIXME this simulates st_synchronize! is it correct?
     // The estimated time may be longer than the real print time.
     simulate_st_synchronize();
-    for (size_t i = 0; i < static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Count); ++i) {
-        TimeMachine& machine = m_time_processor.machines[i];
-        if (!machine.enabled)
-            continue;
+    defer([this, code]() {
+        for (TimeMachine& machine : m_time_processor.machines) {
+            if (!machine.enabled)
+                continue;
 
-        TimeMachine::CustomGCodeTime& gcode_time = machine.gcode_time;
-        gcode_time.needed = true;
-        if (gcode_time.cache != 0.0f) {
-            gcode_time.times.push_back({ code, gcode_time.cache });
-            gcode_time.cache = 0.0f;
+            TimeMachine::CustomGCodeTime& gcode_time = machine.gcode_time;
+            gcode_time.needed = true;
+            if (gcode_time.cache != 0.0f) {
+                gcode_time.times.push_back({ code, gcode_time.cache });
+                gcode_time.cache = 0.0f;
+            }
         }
-    }
+    });
 }
 
 void GCodeProcessor::process_filaments(CustomGCode::Type code)
@@ -8789,15 +8715,20 @@ void GCodeProcessor::calculate_time(GCodeProcessorResult& result, size_t keep_la
 
 void GCodeProcessor::simulate_st_synchronize(float additional_time, EMoveType target_move_type)
 {
-    calculate_time(m_result, 0, additional_time, target_move_type);
-    if (m_flavor == gcfKlipper) {
-        // ToolHead overrides the normal look-ahead window with BUFFER_TIME_HIGH
-        // at startup and after synchronization: 2 s on legacy, 1 s on modern Klipper.
-        for (TimeMachine& machine : m_time_processor.machines) {
-            machine.klipper_junction_flush = machine.requested_accel_to_decel >= 0.0f ? 2.0f : 1.0f;
-            machine.klipper_queue_priming = true;
+    defer([this, additional_time, target_move_type]() {
+        calculate_time(m_result, 0, additional_time, target_move_type);
+        if (m_flavor == gcfKlipper) {
+            // ToolHead overrides the normal look-ahead window with BUFFER_TIME_HIGH
+            // at startup and after synchronization: 2 s on legacy, 1 s on modern Klipper.
+            for (TimeMachine& machine : m_time_processor.machines) {
+                machine.klipper_junction_flush = machine.planned_accel_to_decel >= 0.0f ? 2.0f : 1.0f;
+                machine.klipper_queue_priming = true;
+            }
         }
-    }
+    });
+    // A single block stays queued, except on Klipper.
+    if (m_queued_blocks > 1 || m_flavor == gcfKlipper)
+        m_queued_blocks = 0;
 }
 
 void GCodeProcessor::update_estimated_times_stats()

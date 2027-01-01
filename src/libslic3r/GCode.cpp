@@ -5453,25 +5453,25 @@ static auto cooled_layers(CoolingBuffer &cooling_buffer)
                });
 }
 
-// Parses the G-code of the layers in parallel, then estimates their time in order, and last writes them and adds up the
-// masses of their extrusions in order.
+// Parses the G-code of the layers in parallel, then estimates their time: reads their moves in order, calculates the moves in
+// parallel and plans their speeds in order. Last writes the layers and adds up the masses of their extrusions in order.
 template<typename OutputStream>
 static auto layers_output(OutputStream &output_stream)
 {
     using Parsed = GCodeReader::ParsedBuffer;
-    using Masses = std::vector<GCodeProcessor::ExtrusionMass>;
+    using Batch  = std::unique_ptr<GCodeProcessor::MoveBatch>;
     struct Estimated
     {
         Parsed gcode;
-        Masses masses;
+        Batch  moves;
     };
-    // The masses and the preview moves of a layer take megabytes. This spares the estimate, the slowest stage, from waiting for
-    // new memory: it reuses the memory of the masses already added up, and the parallel stage prepares the memory of the moves.
+    // The batches and the preview moves of a layer take megabytes. This spares the stages in order from waiting for new memory:
+    // they reuse the batches already written, and the parallel stage prepares the memory of the preview moves.
     struct SpareMemory
     {
-        tbb::concurrent_queue<Masses> masses;
-        SpareBlocks                   moves{GCodeProcessorResult::MOVES_PER_BLOCK * sizeof(GCodeProcessorResult::MoveVertex)};
-        std::atomic<size_t>           lines_ahead{0};
+        tbb::concurrent_queue<Batch> batches;
+        SpareBlocks                  moves{GCodeProcessorResult::MOVES_PER_BLOCK * sizeof(GCodeProcessorResult::MoveVertex)};
+        std::atomic<size_t>          lines_ahead{0};
     };
     auto spare = std::make_shared<SpareMemory>();
     return tbb::make_filter<std::string, Parsed>(slic3r_tbb_filtermode::parallel,
@@ -5483,16 +5483,27 @@ static auto layers_output(OutputStream &output_stream)
                }) &
            tbb::make_filter<Parsed, Estimated>(slic3r_tbb_filtermode::serial_in_order,
                [&output_stream, spare](Parsed gcode) {
-                   Masses masses;
-                   spare->masses.try_pop(masses);
-                   output_stream.estimate(gcode, masses, spare->moves);
-                   spare->lines_ahead -= gcode.lines_count();
-                   return Estimated{std::move(gcode), std::move(masses)};
+                   Batch moves;
+                   if (!spare->batches.try_pop(moves))
+                       moves = std::make_unique<GCodeProcessor::MoveBatch>();
+                   output_stream.read(gcode, *moves);
+                   return Estimated{std::move(gcode), std::move(moves)};
+               }) &
+           tbb::make_filter<Estimated, Estimated>(slic3r_tbb_filtermode::parallel,
+               [&output_stream](Estimated layer) {
+                   output_stream.calculate(*layer.moves);
+                   return layer;
+               }) &
+           tbb::make_filter<Estimated, Estimated>(slic3r_tbb_filtermode::serial_in_order,
+               [&output_stream, spare](Estimated layer) {
+                   output_stream.plan(*layer.moves, spare->moves);
+                   spare->lines_ahead -= layer.gcode.lines_count();
+                   return layer;
                }) &
            tbb::make_filter<Estimated, void>(slic3r_tbb_filtermode::serial_in_order,
                [&output_stream, spare](Estimated layer) {
-                   output_stream.write_estimated(layer.gcode, layer.masses);
-                   spare->masses.push(std::move(layer.masses));
+                   output_stream.write_estimated(layer.gcode, *layer.moves);
+                   spare->batches.push(std::move(layer.moves));
                });
 }
 
@@ -9701,10 +9712,10 @@ void GCode::GCodeOutputStream::write(const char *what)
     }
 }
 
-void GCode::GCodeOutputStream::write_estimated(const GCodeReader::ParsedBuffer &what, const std::vector<GCodeProcessor::ExtrusionMass> &masses)
+void GCode::GCodeOutputStream::write_estimated(const GCodeReader::ParsedBuffer &what, const GCodeProcessor::MoveBatch &batch)
 {
     this->write_to_file(what.text().c_str());
-    m_processor.add_masses(masses);
+    m_processor.add_masses(batch.masses());
 }
 
 void GCode::GCodeOutputStream::write_to_file(const char *what)

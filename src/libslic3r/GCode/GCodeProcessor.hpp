@@ -887,6 +887,8 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
                 bool recalculate{ false };
                 bool nominal_length{ false };
                 bool prepare_stage{ false };
+                // Klipper: planned together with the block before it.
+                bool joins_previous{ false };
             };
 
             EMoveType move_type{ EMoveType::Noop };
@@ -994,6 +996,8 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             float requested_accel_to_decel{ -1.0f };
             float klipper_junction_flush{ 1.0f };
             bool klipper_queue_priming{ true };
+            // requested_accel_to_decel at the move being planned, which is behind the line being read.
+            float planned_accel_to_decel{ -1.0f };
             // We accumulate total print time in doubles to reduce the loss of precision
             // while adding big floating numbers with small float numbers.
             double time; // s
@@ -1005,8 +1009,6 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             std::vector<StopTime> stop_times;
             std::string line_m73_main_mask;
             std::string line_m73_stop_mask;
-            State curr;
-            State prev;
             CustomGCodeTime gcode_time;
             std::vector<TimeBlock> blocks;
             // Kept in blocks, like GCodeProcessorResult::Moves.
@@ -1279,16 +1281,12 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         {
             GCodeProcessorResult& m_result;
             std::optional<size_t> m_move_id;
-            std::optional<size_t> m_custom_gcode_per_print_z_id;
 
         public:
             explicit OptionsZCorrector(GCodeProcessorResult& result) : m_result(result) {
             }
 
-            void set() {
-                m_move_id = m_result.moves.size() - 1;
-                m_custom_gcode_per_print_z_id = m_result.custom_gcode_per_print_z.size() - 1;
-            }
+            void set() { m_move_id = m_result.moves.size() - 1; }
 
             // The time pass inserts actual speed moves in front of the moves of its blocks, and the stored
             // vertex has no block of its own, so it shifts with every insertion made before it.
@@ -1305,7 +1303,7 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
 
             // Returns the index of the move erased from the list, if any.
             std::optional<size_t> update(float height) {
-                if (!m_move_id.has_value() || !m_custom_gcode_per_print_z_id.has_value())
+                if (!m_move_id.has_value())
                     return std::nullopt;
 
                 const Vec3f  position = m_result.moves.back().position;
@@ -1315,15 +1313,11 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
                 move.position = position;
                 move.height = height;
                 m_result.moves.erase(m_result.moves.begin() + erased);
-                m_result.custom_gcode_per_print_z[*m_custom_gcode_per_print_z_id].print_z = position.z();
                 reset();
                 return erased;
             }
 
-            void reset() {
-                m_move_id.reset();
-                m_custom_gcode_per_print_z_id.reset();
-            }
+            void reset() { m_move_id.reset(); }
         };
 
 #if ENABLE_GCODE_VIEWER_DATA_CHECKING
@@ -1415,6 +1409,113 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         };
 
     private:
+        // Orca: Bambu Lab firmware runs a G2/G3 as one smooth arc. While process_G2_G3() times such an arc as
+        // chords, this describes it, so the chords take the arc's own speed limit and neither meet each other
+        // nor the moves around the arc at jerk limited corners.
+        struct SmoothArc
+        {
+            float radius; // mm
+            Vec3f start_tangent;
+            Vec3f end_tangent;
+            bool first_chord;
+            bool last_chord;
+        };
+
+    public:
+        // A stretch of G-code on its way through the three steps of its time estimate, which can run on different threads:
+        // read_batch() goes through the lines in order and collects the moves, calculate_batch() calculates the blocks of the
+        // moves, each of which depends on few moves before it, so that batches can be calculated at the same time, and
+        // plan_batch() plans the speeds of the blocks in order.
+        class MoveBatch
+        {
+        public:
+            const std::vector<ExtrusionMass>& masses() const { return m_masses; }
+
+        private:
+            friend class GCodeProcessor;
+
+            // A block depends on the move before it, whose speed depends on the direction of the one before that.
+            static constexpr size_t LEAD_IN_MOVES = 2;
+
+            // What the machine limits a move by, per time mode.
+            struct ModeLimits
+            {
+                float min_extruding_rate;
+                float min_travel_rate;
+                std::array<float, 4> max_feedrate;
+                std::array<float, 4> max_acceleration;
+                std::array<float, 4> max_jerk;
+                float junction_deviation;
+                float acceleration;
+                float retract_acceleration;
+                float travel_acceleration;
+                float extrude_factor;
+                float cruise_acceleration;
+
+                bool operator==(const ModeLimits& rhs) const
+                {
+                    return min_extruding_rate == rhs.min_extruding_rate && min_travel_rate == rhs.min_travel_rate &&
+                        max_feedrate == rhs.max_feedrate && max_acceleration == rhs.max_acceleration && max_jerk == rhs.max_jerk &&
+                        junction_deviation == rhs.junction_deviation && acceleration == rhs.acceleration &&
+                        retract_acceleration == rhs.retract_acceleration && travel_acceleration == rhs.travel_acceleration &&
+                        extrude_factor == rhs.extrude_factor && cruise_acceleration == rhs.cruise_acceleration;
+                }
+            };
+            struct Limits
+            {
+                GCodeFlavor flavor;
+                std::array<ModeLimits, static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Count)> modes;
+            };
+            struct MoveInput
+            {
+                AxisCoords delta_pos; // mm
+                float feedrate; // mm/s
+                EMoveType type;
+                ExtrusionRole role;
+                SkipType skippable_type;
+                unsigned int g1_line_id;
+                unsigned int remaining_internal_g1_lines;
+                unsigned int layer_id;
+                bool prepare_stage;
+                // Only timed, without a move in the result.
+                bool is_virtual;
+                // Whether the queue of the planner holds a block before this one.
+                bool has_previous;
+                // Indices into m_limits and m_arcs, -1 for no arc.
+                unsigned int limits;
+                int arc{ -1 };
+                // The count of m_moves to store before planning this one.
+                size_t moves_before;
+            };
+            struct LeadIn
+            {
+                MoveInput input;
+                Limits limits;
+                std::optional<SmoothArc> arc;
+            };
+            // What a line does to the planner apart from adding a move, once the inputs and moves before it went through.
+            struct Event
+            {
+                size_t inputs_before;
+                size_t moves_before;
+                std::function<void()> action;
+            };
+
+            void clear();
+
+            // Starts with a copy of the last moves of the batch before, which are only there for their effect on the next ones.
+            std::vector<MoveInput> m_inputs;
+            size_t m_lead_in_count{ 0 };
+            std::vector<Limits> m_limits;
+            std::vector<SmoothArc> m_arcs;
+            std::vector<GCodeProcessorResult::MoveVertex> m_moves;
+            std::vector<Event> m_events;
+            std::vector<ExtrusionMass> m_masses;
+            // Per time mode, in the order of m_inputs.
+            std::array<std::vector<TimeBlock>, static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Count)> m_blocks;
+        };
+
+    private:
         CommandProcessor m_command_processor;
         GCodeReader m_parser;
         // Belt printer: the belt keys of the loaded file's config block (plus the bed they
@@ -1451,8 +1552,6 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         SkipType m_skippable_type{SkipType::stNone};
         int m_object_label_id{-1};
         MassLocator m_mass_locator;
-        // Where the masses of the extrusions go instead of being added up, if set.
-        std::vector<ExtrusionMass>* m_pending_masses{ nullptr };
         bool m_skip_masses{ false };
         float m_print_z{0.0f};
         void store_layer_z(float z);
@@ -1525,17 +1624,6 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         unsigned int m_line_id;
         unsigned int m_last_line_id;
         float m_feedrate; // mm/s
-        // Orca: Bambu Lab firmware runs a G2/G3 as one smooth arc. While process_G2_G3() times such an arc as
-        // chords, this describes it, so the chords take the arc's own speed limit and neither meet each other
-        // nor the moves around the arc at jerk limited corners.
-        struct SmoothArc
-        {
-            float radius; // mm
-            Vec3f start_tangent;
-            Vec3f end_tangent;
-            bool first_chord;
-            bool last_chord;
-        };
         std::optional<SmoothArc> m_smooth_arc;
         float m_width; // mm
         float m_height; // mm
@@ -1587,6 +1675,21 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         // Orca: the seam detector candidate is such a wall, so "Overhang wall" counts as "Outer wall".
         bool m_outer_overhang_candidate{false};
         OptionsZCorrector m_options_z_corrector;
+        // The item of custom_gcode_per_print_z whose height the next extrusion sets.
+        std::optional<size_t> m_custom_gcode_to_correct;
+        // The batch being read.
+        MoveBatch* m_batch{ nullptr };
+        // For the G-code that is not passed between threads, kept to reuse its memory.
+        MoveBatch m_own_batch;
+        // The last moves of the batch read last.
+        std::vector<MoveBatch::LeadIn> m_lead_in;
+        // Whether the last limits of the batch may be outdated.
+        bool m_limits_changed{ true };
+        // The position of the move stored last, which may not have reached the result yet.
+        Vec3f m_last_move_position{ Vec3f::Zero() };
+        // The count of blocks that the planner will have in its queue once it gets to the current line. For Klipper, only
+        // whether there are any.
+        size_t m_queued_blocks{ 0 };
         size_t m_last_default_color_id;
         bool m_detect_layer_based_on_tag {false};
         int m_seams_count;
@@ -1699,10 +1802,11 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             m_result.moves.emplace_back(GCodeProcessorResult::MoveVertex());
         }
         void process_buffer(const std::string& buffer);
-        // Replaces masses by those of the extrusions, for add_masses() to add up in the same order. It may run on another thread
-        // than this one, as only it, reset() and finalize() use the summed masses.
-        // The moves take their memory from spare_blocks first.
-        void process_buffer(const GCodeReader::ParsedBuffer& buffer, std::vector<ExtrusionMass>& masses, SpareBlocks* spare_blocks = nullptr);
+        // The steps of process_buffer() for parsed G-code. The first and the last one have to go through the batches in order, the
+        // last one takes the memory of the moves from spare_blocks. None of them adds up the masses of the batch.
+        void read_batch(const GCodeReader::ParsedBuffer& buffer, MoveBatch& batch);
+        void calculate_batch(MoveBatch& batch, bool parallel = true) const;
+        void plan_batch(const MoveBatch& batch, SpareBlocks* spare_blocks = nullptr);
         void add_masses(const std::vector<ExtrusionMass>& masses);
         void finalize(bool post_process);
 
@@ -1938,6 +2042,26 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         // map is empty.
         void handle_offsets_of_second_process(const TimeProcessor::InsertedLinesMap& inserted_operation_lines);
 
+        void begin_batch(MoveBatch& batch);
+        void end_batch();
+        // Runs the remaining steps for m_own_batch.
+        void finish_batch(bool parallel);
+        // Runs action in plan_batch(), after the moves read so far. What it takes from the line being read has to be copied.
+        void defer(std::function<void()> action);
+        const MoveBatch::Limits& current_limits();
+        void add_move(const AxisCoords& delta_pos, EMoveType type, unsigned int remaining_internal_g1_lines, bool is_virtual);
+        // The motion of a move and its block, from those of the move before it.
+        static TimeMachine::State calculate_block(const MoveBatch& batch, const MoveBatch::MoveInput& move, size_t mode,
+                                                  const TimeMachine::State& prev, const TimeBlock& prev_block, TimeBlock& block);
+        void calculate_blocks(MoveBatch& batch, size_t begin, size_t end) const;
+        // Adds a zero-distance time block for the tool-change move stored last.
+        void add_tool_change_block();
+        // Lets the next extrusion set the height of the custom G-code stored last.
+        void correct_last_custom_gcode();
+        // The move stored last, if the current line extrudes it.
+        GCodeProcessorResult::MoveVertex* extrusion_of_line();
+        void set_accel_to_decel(TimeMachine& machine, float value);
+
         //BBS: different path_type is only used for arc move
         void store_move_vertex(EMoveType type, EMovePathType path_type = EMovePathType::Noop_move, bool internal_only = false);
         void store_mass(int filament_id, float volume);
@@ -1948,8 +2072,6 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         // Resolve the SKIPPABLE_TYPE payload to a SkipType.
         void set_skippable_type(const std::string_view type);
 
-        float minimum_feedrate(PrintEstimatedStatistics::ETimeMode mode, float feedrate) const;
-        float minimum_travel_feedrate(PrintEstimatedStatistics::ETimeMode mode, float feedrate) const;
         // Speed/acceleration limit arrays are slot-major with two mode entries per machine slot:
         // [slot*2 + mode], slot from get_machine_config_idx() (0 = the only slot on single-variant
         // printers, whose arrays hold just [Normal, Stealth]). The 2-arg forms read slot 0 and stay
@@ -1960,18 +2082,17 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         float get_axis_max_acceleration(PrintEstimatedStatistics::ETimeMode mode, Axis axis, int machine_idx) const;
         float get_axis_max_jerk_with_jd(PrintEstimatedStatistics::ETimeMode mode, Axis axis, float acceleration) const;
         float get_axis_max_jerk_with_jd(PrintEstimatedStatistics::ETimeMode mode, Axis axis) const;
-        // Orca: junction deviation for a block at the given acceleration, 0 for a classic jerk machine.
-        float get_junction_deviation(PrintEstimatedStatistics::ETimeMode mode, float acceleration) const;
+        // Orca: junction deviation at the current acceleration, 0 for a classic jerk machine.
+        float get_junction_deviation(PrintEstimatedStatistics::ETimeMode mode) const;
         // Orca: acceleration along the junction direction, clamped by the per axis limits.
-        float calc_junction_acceleration(const TimeBlock& block, const Vec4f& junction_unit_vec,
-                                         PrintEstimatedStatistics::ETimeMode mode) const;
+        static float calc_junction_acceleration(const TimeBlock& block, const Vec4f& junction_unit_vec,
+                                                const MoveBatch::ModeLimits& limits);
         // Orca: entry speed from the junction deviation model, which limits a corner by its angle alone
         // and is therefore isotropic, unlike per axis jerk. Negative means classic jerk applies instead.
-        float calc_vmax_junction_deviation(const TimeBlock& block, const TimeMachine::State& prev,
-                                           const TimeMachine::State& curr, bool has_prev_move,
-                                           PrintEstimatedStatistics::ETimeMode mode) const;
+        static float calc_vmax_junction_deviation(const TimeBlock& block, const TimeBlock& previous,
+                                                  const TimeMachine::State& prev, const TimeMachine::State& curr,
+                                                  bool has_prev_move, const MoveBatch::ModeLimits& limits, GCodeFlavor flavor);
         float get_axis_max_jerk(PrintEstimatedStatistics::ETimeMode mode, Axis axis) const;
-        Vec3f get_xyz_max_jerk(PrintEstimatedStatistics::ETimeMode mode) const;
         float get_retract_acceleration(PrintEstimatedStatistics::ETimeMode mode) const;
         void  set_retract_acceleration(PrintEstimatedStatistics::ETimeMode mode, float value);
     float get_acceleration(PrintEstimatedStatistics::ETimeMode mode) const;
