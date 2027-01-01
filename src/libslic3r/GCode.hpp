@@ -457,11 +457,12 @@ protected:
         // Write a string into a file.
         void write(const std::string& what) { this->write(what.c_str()); }
         void write(const char* what);
-        // The two halves of write(), which can run on different threads: the first one collects the masses of the extrusions,
-        // the second one writes the string into a file and adds up these masses.
-        void estimate(const GCodeReader::ParsedBuffer& what, std::vector<GCodeProcessor::ExtrusionMass>& masses, SpareBlocks& spare_blocks)
-            { m_processor.process_buffer(what, masses, &spare_blocks); }
-        void write_estimated(const GCodeReader::ParsedBuffer& what, const std::vector<GCodeProcessor::ExtrusionMass>& masses);
+        // The steps of write() for parsed G-code, which can run on different threads: the first three ones estimate its time as the
+        // steps of the processor do, the last one writes the string into a file and adds up the masses of its extrusions.
+        void read(const GCodeReader::ParsedBuffer& what, GCodeProcessor::MoveBatch& batch) { m_processor.read_batch(what, batch); }
+        void calculate(GCodeProcessor::MoveBatch& batch) const { m_processor.calculate_batch(batch); }
+        void plan(const GCodeProcessor::MoveBatch& batch, SpareBlocks& spare_blocks) { m_processor.plan_batch(batch, &spare_blocks); }
+        void write_estimated(const GCodeReader::ParsedBuffer& what, const GCodeProcessor::MoveBatch& batch);
 
         // Write a string into a file.
         // Add a newline, if the string does not end with a newline already.

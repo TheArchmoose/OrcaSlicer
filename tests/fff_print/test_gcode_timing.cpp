@@ -6,6 +6,7 @@
 #include <catch2/matchers/catch_matchers.hpp>
 #include <catch2/catch_message.hpp>
 #include "libslic3r/GCode/GCodeProcessor.hpp"
+#include "libslic3r/GCodeReader.hpp"
 #include "libslic3r/Machine.hpp"
 #include "libslic3r/MultiNozzleUtils.hpp"
 #include "libslic3r/PrintConfig.hpp"
@@ -931,4 +932,75 @@ TEST_CASE("M400 without a delay waits for the queue to drain", "[GCodeTiming][Kl
 {
     REQUIRE_THAT(klipper_time("G90\nG1 X40 F30000\nM400\nG1 X80\n"),
                  WithinRel(2.0 * rest_to_rest_time(40.0, 500.0, klipper_accel, klipper_pseudo_accel), 1e-6));
+}
+
+TEST_CASE("G-code read ahead of its planning gets the times of G-code processed at once", "[GCodeTiming]")
+{
+    const GCodeFlavor flavor = GENERATE(gcfMarlinFirmware, gcfKlipper);
+    // Short and long moves around corners, with what else waits for the planner, changes its limits or follows a custom G-code.
+    std::string gcode = "G90\nM83\nG1 X10 Y10 Z0.2 F6000\n; FEATURE: Outer wall\n";
+    for (int i = 0; i < 1500; ++i) {
+        gcode += "G1 X" + std::to_string(50 + (i % 7) * 3) + " Y" + std::to_string(50 + (i * i) % 11) + " E0.05 F" + std::to_string(1200 + 37 * (i % 200)) + "\n";
+        if (i % 100 == 20)
+            gcode += flavor == gcfKlipper ? "SET_VELOCITY_LIMIT ACCEL=" + std::to_string(1000 + i) + " ACCEL_TO_DECEL=" + std::to_string(500 + i) + "\n" :
+                                            "M204 S" + std::to_string(1000 + i) + "\nM205 X" + std::to_string(5 + i / 100) + "\n";
+        if (i % 300 == 50)
+            gcode += "G4 P500\n";
+        if (i % 400 == 70)
+            gcode += "; CUSTOM_GCODE\n";
+        if (i % 500 == 90)
+            gcode += "; PAUSE_PRINTING\n";
+        if (i % 600 == 110)
+            gcode += "T" + std::to_string((i / 600 + 1) % 2) + "\n";
+        if (i % 250 == 130)
+            gcode += "G2 X80 Y60 I5 J5 E0.5\n;VG1 X1 E1 F600\n";
+    }
+    FullPrintConfig config = make_config(5., 7., 0.);
+    config.gcode_flavor.value = flavor;
+
+    GCodeProcessor at_once;
+    at_once.apply_config(config);
+    at_once.initialize_result_moves();
+    at_once.process_buffer(gcode);
+    at_once.finalize(false);
+
+    GCodeProcessor ahead;
+    ahead.apply_config(config);
+    ahead.initialize_result_moves();
+    std::vector<GCodeProcessor::MoveBatch> batches;
+    std::istringstream lines(gcode);
+    std::string        line;
+    while (lines) {
+        std::string part;
+        // Batches of one move up to more than the planner queues.
+        for (size_t count = 1 + batches.size() * batches.size() * 5; count > 0 && std::getline(lines, line); --count)
+            part += line + "\n";
+        ahead.read_batch(GCodeReader::ParsedBuffer(part), batches.emplace_back());
+    }
+    REQUIRE(batches.size() > 5);
+    for (size_t i = batches.size(); i-- > 0;)
+        ahead.calculate_batch(batches[i]);
+    for (const GCodeProcessor::MoveBatch& batch : batches) {
+        ahead.plan_batch(batch);
+        ahead.add_masses(batch.masses());
+    }
+    ahead.finalize(false);
+
+    const GCodeProcessorResult &expected = at_once.get_result(), &result = ahead.get_result();
+    REQUIRE(result.moves.size() == expected.moves.size());
+    for (size_t i = 0; i < expected.moves.size(); ++i) {
+        INFO("move " << i);
+        REQUIRE(result.moves[i].type == expected.moves[i].type);
+        REQUIRE(result.moves[i].gcode_id == expected.moves[i].gcode_id);
+        REQUIRE(result.moves[i].position == expected.moves[i].position);
+        REQUIRE(result.moves[i].actual_feedrate == expected.moves[i].actual_feedrate);
+        REQUIRE(result.moves[i].time[NORMAL] == expected.moves[i].time[NORMAL]);
+    }
+    const auto &time = result.print_statistics.modes[NORMAL], &expected_time = expected.print_statistics.modes[NORMAL];
+    CHECK(expected_time.time > 0.f);
+    CHECK(time.time == expected_time.time);
+    CHECK(time.custom_gcode_times == expected_time.custom_gcode_times);
+    REQUIRE(result.custom_gcode_per_print_z.size() == expected.custom_gcode_per_print_z.size());
+    for (size_t i = 0; i < expected.custom_gcode_per_print_z.size(); ++i)
+        CHECK(result.custom_gcode_per_print_z[i].print_z == expected.custom_gcode_per_print_z[i].print_z);
 }
