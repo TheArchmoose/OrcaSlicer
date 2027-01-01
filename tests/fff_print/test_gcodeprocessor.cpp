@@ -2378,8 +2378,10 @@ TEST_CASE("Parsed G-code gives the same moves with and without prepared memory",
     GCodeProcessor prepared;
     prepared.apply_config(FullPrintConfig());
     prepared.initialize_result_moves();
-    std::vector<GCodeProcessor::ExtrusionMass> masses;
-    prepared.process_buffer(GCodeReader::ParsedBuffer(gcode), masses, &spare);
+    GCodeProcessor::MoveBatch batch;
+    prepared.read_batch(GCodeReader::ParsedBuffer(gcode), batch);
+    prepared.calculate_batch(batch);
+    prepared.plan_batch(batch, &spare);
     CHECK(spare.size() == 0);
     CHECK(SpareBlocks::current == nullptr);
 
