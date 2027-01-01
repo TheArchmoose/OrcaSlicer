@@ -42,7 +42,7 @@ static indexed_triangle_set subdivide(const indexed_triangle_set &in, double amp
 }
 int main(int argc, char **argv) {
     if (argc < 7) return 2;
-    set_logging_level(0); boost::log::core::get()->set_logging_enabled(false); set_temporary_dir("/tmp");
+    if (getenv("BENCH_LOG")) set_logging_level(4); else { set_logging_level(0); boost::log::core::get()->set_logging_enabled(false); } set_temporary_dir("/tmp");
     std::string path = argv[1]; double scale = atof(argv[2]); int threads = atoi(argv[3]), sub = atoi(argv[4]), copies = atoi(argv[5]);
     bool stages = std::string(argv[6]) == "stages";
     tbb::global_control gc(tbb::global_control::max_allowed_parallelism, threads);
