@@ -10,6 +10,7 @@
 #include "libslic3r/Utils.hpp"
 #include "libslic3r/Format/DRC.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
+#include "result_hash.hpp"
 #include <boost/log/core.hpp>
 #include <tbb/global_control.h>
 #include <sys/resource.h>
@@ -80,6 +81,7 @@ int main(int argc, char **argv) {
     size_t layers = 0; for (auto *o : print.objects()) layers += o->layers().size();
     GCodeProcessorResult res; std::string out = "/tmp/bench_" + std::to_string(getpid()) + ".gcode";
     print.export_gcode(out, &res, nullptr); mark("gcode_export");
+    if (getenv("BENCH_HASH")) print_hash(res);
     rusage r; getrusage(RUSAGE_SELF, &r);
     FILE *f = fopen(out.c_str(), "rb"); long sz = 0; if (f) { fseek(f, 0, SEEK_END); sz = ftell(f); fclose(f); }
     if (!getenv("BENCH_KEEP")) remove(out.c_str()); else printf("GCODE\t%s\n", out.c_str());
