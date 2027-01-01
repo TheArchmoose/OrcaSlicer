@@ -104,7 +104,6 @@ public:
         return best_leaf >= 0;
     }
 
-private:
     using Lanes = Eigen::Array<float, 4, 1>;
 
     struct Node {
@@ -115,6 +114,11 @@ private:
         int32_t                num_children { 0 };
     };
 
+    const std::vector<Node>&   nodes() const { return m_nodes; }
+    // Indices of the faces.
+    const std::vector<size_t>& leaves() const { return m_leaves; }
+
+private:
     int32_t build(const Tree3f &tree, size_t root)
     {
         const int32_t idx = int32_t(m_nodes.size());

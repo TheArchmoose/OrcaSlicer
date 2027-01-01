@@ -1,5 +1,6 @@
 #include "SeamPlacer.hpp"
 #include "SeamContour.hpp"
+#include "GpuVisibility.hpp"
 
 #include "libslic3r/Point.hpp"
 #include "libslic3r/AABBTreeIndirect.hpp"
@@ -18,11 +19,15 @@
 #include "tbb/parallel_for.h"
 #include "tbb/blocked_range.h"
 #include "tbb/parallel_reduce.h"
+#include "tbb/task_arena.h"
+#include <array>
 #include <atomic>
 #include <Eigen/Geometry>
 #include <boost/log/trivial.hpp>
 #include <boost/format.hpp>
+#include <chrono>
 #include <cmath>
+#include <future>
 #include <cstdint>
 #include <cstdlib>
 #include <cstddef>
@@ -187,23 +192,35 @@ std::vector<float> raycast_visibility(const AABBTreeIndirect::Tree<3, float> &ra
 
   const AABBTreeIndirect::WideRayTree wide_tree(raycasting_tree);
 
+  constexpr float decrease_step = 1.0f / (SeamPlacer::sqr_rays_per_sample_point * SeamPlacer::sqr_rays_per_sample_point);
+  // Without the occluded rays.
+  const auto initial_visibility = [&samples, seam_position](size_t s_idx) {
+    float visibility = 1.0f;
+    if (seam_position == spAlignedBack) {
+        const float front_adjustment = std::clamp((samples.normals[s_idx].dot(Vec3f(0.0f, -1.0f, 0.0f)) + 1.2f) * 0.5f, 0.0f, 1.0f);
+        visibility += front_adjustment;
+    }
+    return visibility;
+  };
+  const auto ray_origin = [&samples](size_t s_idx) -> Vec3f {
+    return samples.positions[s_idx] + samples.normals[s_idx] * 0.01f; // start above surface.
+  };
+  const auto hits_front = [&triangles, &wide_tree](const Vec3f &origin, const Vec3f &final_ray_dir) {
+    igl::Hit<float> hitpoint;
+    return wide_tree.intersect_ray_first_hit(triangles.vertices, triangles.indices, origin.cast<double>(), final_ray_dir.cast<double>(), hitpoint) &&
+           its_face_normal(triangles, hitpoint.id).dot(final_ray_dir) <= 0;
+  };
+
   std::vector<float> result(samples.positions.size());
-  tbb::parallel_for(tbb::blocked_range<size_t>(0, result.size()),
-                    [&triangles, &precomputed_sample_directions, model_contains_negative_parts, negative_volumes_start_index,
-                     &raycasting_tree, &wide_tree, &result, &samples, seam_position](tbb::blocked_range<size_t> r) {
+  const auto cast_on_cpu = [&triangles, &precomputed_sample_directions, model_contains_negative_parts, negative_volumes_start_index,
+                            &raycasting_tree, &result, &samples, &initial_visibility, &ray_origin, &hits_front](size_t begin, size_t end) {
                       // Maintaining hits memory outside of the loop, so it does not have to be reallocated for each query.
                       std::vector<igl::Hit<float>> hits;
-                      for (size_t s_idx = r.begin(); s_idx < r.end(); ++s_idx) {
-                        result[s_idx] = 1.0f;
-                        constexpr float decrease_step = 1.0f
-                                                        / (SeamPlacer::sqr_rays_per_sample_point * SeamPlacer::sqr_rays_per_sample_point);
+                      for (size_t s_idx = begin; s_idx < end; ++s_idx) {
+                        result[s_idx] = initial_visibility(s_idx);
 
                         const Vec3f &center = samples.positions[s_idx];
                         const Vec3f &normal = samples.normals[s_idx];
-                        if (seam_position == spAlignedBack) {
-                            const float front_adjustment = std::clamp((normal.dot(Vec3f(0.0f, -1.0f, 0.0f)) + 1.2f) * 0.5f, 0.0f, 1.0f);
-                            result[s_idx] += front_adjustment;
-                        }
 
                         // apply the local direction via Frame struct - the local_dir is with respect to +Z being forward
                         Frame f;
@@ -212,18 +229,13 @@ std::vector<float> raycast_visibility(const AABBTreeIndirect::Tree<3, float> &ra
                         for (const auto &dir : precomputed_sample_directions) {
                           Vec3f final_ray_dir = (f.to_world(dir));
                           if (!model_contains_negative_parts) {
-                            igl::Hit<float> hitpoint;
-                            Vec3d final_ray_dir_d = final_ray_dir.cast<double>();
-                            Vec3d ray_origin_d = (center + normal * 0.01f).cast<double>(); // start above surface.
-                            bool hit = wide_tree.intersect_ray_first_hit(triangles.vertices, triangles.indices, ray_origin_d, final_ray_dir_d, hitpoint);
-                            if (hit && its_face_normal(triangles, hitpoint.id).dot(final_ray_dir) <= 0) {
+                            if (hits_front(ray_origin(s_idx), final_ray_dir))
                               result[s_idx] -= decrease_step;
-                            }
                           } else { //TODO improve logic for order based boolean operations - consider order of volumes
                             bool casting_from_negative_volume = samples.triangle_indices[s_idx]
                                                                 >= negative_volumes_start_index;
 
-                            Vec3d ray_origin_d = (center + normal * 0.01f).cast<double>(); // start above surface.
+                            Vec3d ray_origin_d = ray_origin(s_idx).cast<double>(); // start above surface.
                             if (casting_from_negative_volume) { // if casting from negative volume face, invert direction, change start pos
                               final_ray_dir = -1.0 * final_ray_dir;
                               ray_origin_d = (center - normal * 0.01f).cast<double>();
@@ -252,7 +264,81 @@ std::vector<float> raycast_visibility(const AABBTreeIndirect::Tree<3, float> &ra
                           }
                         }
                       }
-                    });
+                    };
+
+  // A GPU casts rays next to the CPU, each taking the next samples when it is done with its last ones. So a slow or failing one
+  // costs little time.
+  std::unique_ptr<GpuVisibility::Scene> gpu_scene;
+  if (!model_contains_negative_parts)
+    gpu_scene = GpuVisibility::make_scene(wide_tree, triangles, precomputed_sample_directions);
+  if (gpu_scene == nullptr) {
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, result.size()),
+                      [&cast_on_cpu](const tbb::blocked_range<size_t> &r) { cast_on_cpu(r.begin(), r.end()); });
+  } else {
+    std::atomic<size_t> next_sample{0};
+    // Returns an empty range when there are no samples left.
+    const auto take = [&next_sample, &result](size_t count) {
+      const size_t begin = std::min(next_sample.fetch_add(count), result.size());
+      return std::make_pair(begin, std::min(begin + count, result.size()));
+    };
+    // The samples that the GPU took without finishing them.
+    std::pair<size_t, size_t> failed{0, 0};
+    size_t                    num_on_gpu = 0, num_uncertain_rays = 0;
+    std::future<void> gpu_done = std::async(std::launch::async, [&]() {
+      // Enough samples to keep the GPU busy for a few milliseconds.
+      size_t                            count = 1024;
+      std::vector<GpuVisibility::Sample> gpu_samples;
+      std::vector<GpuVisibility::Rays>   rays;
+      for (;;) {
+        // Leaves samples to the CPU, so that it does not wait long for the last ones.
+        const size_t remaining = result.size() - std::min(result.size(), next_sample.load());
+        const auto [begin, end] = take(std::max<size_t>(64, std::min(count, remaining / 2)));
+        if (begin == end)
+          return;
+        gpu_samples.clear();
+        for (size_t s_idx = begin; s_idx < end; ++s_idx) {
+          Frame f;
+          f.set_from_z(samples.normals[s_idx]);
+          const auto to_array = [](const Vec3f &v) { return std::array<float, 3>{ v.x(), v.y(), v.z() }; };
+          gpu_samples.push_back({ to_array(ray_origin(s_idx)), to_array(f.binormal()), to_array(f.tangent()), to_array(f.normal()) });
+        }
+        const auto start = std::chrono::steady_clock::now();
+        if (!gpu_scene->cast(gpu_samples.data(), gpu_samples.size(), rays)) {
+          failed = { begin, end };
+          return;
+        }
+        num_on_gpu += end - begin;
+        const double milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        count = std::clamp(size_t(double(end - begin) * 4. / std::max(milliseconds, 0.01)), size_t(64), GpuVisibility::MAX_SAMPLES);
+        for (size_t s_idx = begin; s_idx < end; ++s_idx) {
+          GpuVisibility::Rays &ray = rays[s_idx - begin];
+          if (ray.uncertain != 0) {
+            Frame f;
+            f.set_from_z(samples.normals[s_idx]);
+            for (size_t i = 0; i < precomputed_sample_directions.size(); ++i)
+              if ((ray.uncertain >> i & 1) != 0) {
+                ++num_uncertain_rays;
+                if (hits_front(ray_origin(s_idx), f.to_world(precomputed_sample_directions[i])))
+                  ray.blocked |= uint32_t(1) << i;
+              }
+          }
+          // One step after the other, which rounds like the CPU's rays do.
+          result[s_idx] = initial_visibility(s_idx);
+          for (; ray.blocked != 0; ray.blocked &= ray.blocked - 1)
+            result[s_idx] -= decrease_step;
+        }
+      }
+    });
+    tbb::parallel_for(0, tbb::this_task_arena::max_concurrency(), [&take, &cast_on_cpu](int) {
+      for (auto range = take(32); range.first != range.second; range = take(32))
+        cast_on_cpu(range.first, range.second);
+    });
+    gpu_done.get();
+    BOOST_LOG_TRIVIAL(debug) << "SeamPlacer: the GPU cast the rays of " << num_on_gpu << " of " << result.size()
+                             << " samples, " << num_uncertain_rays << " of these rays were recast";
+    tbb::parallel_for(tbb::blocked_range<size_t>(failed.first, failed.second),
+                      [&cast_on_cpu](const tbb::blocked_range<size_t> &r) { cast_on_cpu(r.begin(), r.end()); });
+  }
 
   BOOST_LOG_TRIVIAL(debug)
       << "SeamPlacer: raycast visibility of " << samples.positions.size() << " samples over " << triangles.indices.size()

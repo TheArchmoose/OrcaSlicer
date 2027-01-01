@@ -322,6 +322,20 @@ modules:
         sha256: deedcabe339165214a3637df4c86a507aef0d793cf8774ff68735f4737e8ddbc
         dest: external-packages/FFMPEG
 
+      # wgpu-native of wgpu-py 0.33.0
+      - type: file
+        only-arches: [x86_64]
+        url: https://files.pythonhosted.org/packages/2b/c6/67fcf94c78fd6006529887b43ca99e6ecbdbfb6df100cd4d85b4627402ac/wgpu-0.33.0-py3-none-manylinux_2_28_x86_64.whl
+        sha256: 5e13ce9f94350f7c70de9edb0fd2843dd38f474fac5aaaca01611ef6dc011c96
+        dest: external-packages/WGPU
+        dest-filename: wgpu-0.33.0-Linux_x64.zip
+      - type: file
+        only-arches: [aarch64]
+        url: https://files.pythonhosted.org/packages/a6/8a/d1d157f9d7a850c7490c70e7f750214f8725a171f766dc34470f7a616a22/wgpu-0.33.0-py3-none-manylinux_2_28_aarch64.whl
+        sha256: 2283de06150cb8a76d60e5dcbf4646fddc4d8b13dc38de3369fb04b8009ce787
+        dest: external-packages/WGPU
+        dest-filename: wgpu-0.33.0-Linux_arm64.zip
+
       # libdatachannel v0.24.5
       # The Git checkout includes the submodules that are missing from the
       # GitHub source archive. DataChannel.cmake consumes it as SOURCE_DIR.

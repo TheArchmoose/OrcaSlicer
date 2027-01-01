@@ -68,6 +68,7 @@ add_executable(${_TEST_NAME}_tests
     test_fill_plane_path.cpp
     test_adaptive_infill_field.cpp
     test_geometry.cpp
+    test_gpu_visibility.cpp
     test_measure.cpp
     test_kdtree.cpp
     test_lightning.cpp
@@ -150,5 +151,6 @@ endif ()
 set_property(TARGET ${_TEST_NAME}_tests PROPERTY FOLDER "tests")
 
 orcaslicer_copy_test_dlls()
+orcaslicer_copy_gpu_library(${_TEST_NAME}_tests)
 
 orcaslicer_discover_tests(${_TEST_NAME}_tests)

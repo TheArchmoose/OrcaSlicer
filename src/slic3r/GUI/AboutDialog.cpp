@@ -136,6 +136,7 @@ void CopyrightsDialog::fill_entries()
         { "Shinyprofiler",                                  "",      "https://code.google.com/p/shinyprofiler" },
         { "SuperSlicer",                                    "",      "https://github.com/supermerill/SuperSlicer" },
         { "TBB",                                            "",      "https://www.intel.cn/content/www/cn/zh/developer/tools/oneapi/onetbb.html" },
+        { "wgpu",                                           "",      "https://wgpu.rs" },
         { "wxWidgets",                                      "",      "https://www.wxwidgets.org" },
         { "zlib",                                           "",      "http://zlib.net" },
 

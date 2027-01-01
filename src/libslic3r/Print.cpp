@@ -110,6 +110,7 @@
 #include "nlohmann/json.hpp"
 
 #include "GCode/ConflictChecker.hpp"
+#include "GCode/GpuVisibility.hpp"
 
 #include <codecvt>
 #include "Format/STEP.hpp"
@@ -3652,6 +3653,9 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
     }
 
     name_tbb_thread_pool_threads_set_locale();
+
+    // Ready by the time the seams are placed.
+    GpuVisibility::prepare();
 
     // IMEX firmware-managed zones: settle the emission-frame shift from the applied config
     // before anything runs. Zero for every printer that is not IMEX + firmware-managed.

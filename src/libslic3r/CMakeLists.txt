@@ -301,6 +301,8 @@ set(lisbslic3r_sources
     GCodeReader.hpp
     GCode/RetractWhenCrossingPerimeters.cpp
     GCode/RetractWhenCrossingPerimeters.hpp
+    GCode/GpuVisibility.cpp
+    GCode/GpuVisibility.hpp
     GCode/SeamPlacer.cpp
     GCode/SeamPlacer.hpp
     GCode/SeamContour.cpp
@@ -871,6 +873,7 @@ target_link_libraries(libslic3r
         semver
         TBB::tbb
         TBB::tbbmalloc
+        webgpu
         ZLIB::ZLIB
         OpenSSL::Crypto
     )

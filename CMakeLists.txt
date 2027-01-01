@@ -1257,6 +1257,24 @@ function(orcaslicer_copy_sos target config postfix output_sos)
     )
 endfunction()
 
+# Puts the optional GPU library next to the target, where GpuVisibility.cpp loads it from.
+if (WIN32)
+    set(ORCA_GPU_LIBRARY "${CMAKE_PREFIX_PATH}/bin/wgpu_native.dll")
+else ()
+    set(ORCA_GPU_LIBRARY "${CMAKE_PREFIX_PATH}/lib/libwgpu_native${CMAKE_SHARED_LIBRARY_SUFFIX}")
+endif ()
+if (NOT EXISTS "${ORCA_GPU_LIBRARY}")
+    message(STATUS "No GPU library in the dependencies, slicing will use the CPU only")
+    set(ORCA_GPU_LIBRARY "")
+endif ()
+function(orcaslicer_copy_gpu_library target)
+    if (ORCA_GPU_LIBRARY)
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${ORCA_GPU_LIBRARY}" "$<TARGET_FILE_DIR:${target}>"
+            VERBATIM)
+    endif ()
+endfunction()
+
 # Bundled sources set their own warning flags, and a plain -Wall there means /Wall
 # (= -Weverything) under clang-cl. Target options are applied after the ones a target
 # set on itself, so these win. Targets are discovered rather than listed so a newly

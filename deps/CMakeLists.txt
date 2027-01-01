@@ -436,6 +436,7 @@ if(NOT OPENSSL_FOUND)
 endif()
 
 include(FFMPEG/FFMPEG.cmake)
+include(WGPU/WGPU.cmake)
 include(Assimp/Assimp.cmake)
 
 include(DataChannel/DataChannel.cmake)
@@ -507,6 +508,7 @@ set(_dep_list
     dep_python3
     dep_wxInspector
     dep_FFMPEG
+    ${WGPU_PKG}
     dep_Assimp
     ${DATACHANNEL_PKG}
     dep_AsyncMqtt
