@@ -8,6 +8,8 @@ orcaslicer_add_cmake_project(mimalloc
         -DMI_BUILD_OBJECT=OFF
         -DMI_BUILD_TESTS=OFF
         -DMI_INSTALL_TOPLEVEL=ON
+        # Huge pages on Linux take up to a third more memory and do not make slicing faster.
+        -DMI_ALLOW_THP=OFF
         # Its default on arm64 does not run on the processors before armv8.1, such as the one of a Raspberry Pi 4.
         -DMI_NO_OPT_ARCH=ON
 )
