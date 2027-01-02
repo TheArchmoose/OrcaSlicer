@@ -697,6 +697,10 @@ set(CMAKE_POLICY_DEFAULT_CMP0167 NEW)
 find_package(CGAL 6.2 REQUIRED)
 find_package(OpenCV REQUIRED core)
 find_package(assimp REQUIRED)
+# The address sanitizer needs its own allocator.
+if (NOT SLIC3R_ASAN)
+    find_package(mimalloc CONFIG REQUIRED)
+endif ()
 unset(CMAKE_POLICY_DEFAULT_CMP0167)
 cmake_policy(POP)
 
@@ -874,6 +878,11 @@ target_link_libraries(libslic3r
         ZLIB::ZLIB
         OpenSSL::Crypto
     )
+
+if (NOT SLIC3R_ASAN)
+    target_compile_definitions(libslic3r PRIVATE SLIC3R_MIMALLOC)
+    target_link_libraries(libslic3r PRIVATE mimalloc-static)
+endif ()
 
 if (APPLE)
     find_library(FOUNDATION Foundation REQUIRED)

@@ -279,6 +279,12 @@ modules:
         sha256: 66dfbaee288f2bc43172440a55d0235dfc7bf885dda6435c038e8000e79582cb
         dest: external-packages/Assimp
 
+      # mimalloc 3.5.1
+      - type: file
+        url: https://github.com/microsoft/mimalloc/archive/refs/tags/v3.5.1.tar.gz
+        sha256: 2602daad9b64b213a8835dee6fadda96d2081c0171bfcd3fb2db39bdc669d6b3
+        dest: external-packages/mimalloc
+
       # OpenSSL 3.5.9 (pinned so every platform ships the same OpenSSL; the
       # bundled CPython's _ssl is built against it)
       - type: file

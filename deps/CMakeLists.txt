@@ -437,6 +437,7 @@ endif()
 
 include(FFMPEG/FFMPEG.cmake)
 include(Assimp/Assimp.cmake)
+include(mimalloc/mimalloc.cmake)
 
 include(DataChannel/DataChannel.cmake)
 set(DATACHANNEL_PKG dep_DataChannel)
@@ -508,6 +509,7 @@ set(_dep_list
     dep_wxInspector
     dep_FFMPEG
     dep_Assimp
+    dep_mimalloc
     ${DATACHANNEL_PKG}
     dep_AsyncMqtt
     ${SPARKLE_PKG}

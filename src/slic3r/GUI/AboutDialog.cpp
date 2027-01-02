@@ -123,6 +123,7 @@ void CopyrightsDialog::fill_entries()
         { "libnest2d",                                      "",      "https://github.com/tamasmeszaros/libnest2d" },
         { "lib_fts",                                        "",      "https://www.forrestthewoods.com" },
         { "Mesa 3D",                                        "",      "https://mesa3d.org" },
+        { "mimalloc",                                       "",      "https://github.com/microsoft/mimalloc" },
         { "Miniz",                                          "",      "https://github.com/richgel999/miniz" },
         { "Nanosvg",                                        "",      "https://github.com/memononen/nanosvg" },
         { "nlohmann/json",                                  "",      "https://json.nlohmann.me" },

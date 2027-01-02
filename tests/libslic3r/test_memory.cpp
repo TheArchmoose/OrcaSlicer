@@ -10,7 +10,10 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <cstdint>
 #include <fstream>
+#include <limits>
+#include <new>
 #include <vector>
 
 #ifdef WIN32
@@ -116,5 +119,25 @@ TEST_CASE("Memory trimming reclaims resident memory after fragmented allocations
     // 2. Post-trim RSS must be significantly less than peak RSS.
     if (peak_rss > initial_rss + (10 * 1024 * 1024)) {
         CHECK(post_trim_rss < peak_rss);
+    }
+}
+
+TEST_CASE("Running out of memory throws instead of ending the program", "[Memory]")
+{
+    // Not known to the compiler, which would refuse the size.
+    volatile size_t huge = std::numeric_limits<size_t>::max() / 4;
+    CHECK_THROWS_AS(::operator new(huge), std::bad_alloc);
+    CHECK_THROWS_AS(::operator new(huge, std::align_val_t(64)), std::bad_alloc);
+    CHECK(::operator new(huge, std::nothrow) == nullptr);
+}
+
+TEST_CASE("Allocations have the alignment asked for", "[Memory]")
+{
+    const size_t align = GENERATE(16, 64, 4096);
+    for (const size_t size : { 1, 100, 5000, 3000000 }) {
+        void *ptr = ::operator new(size, std::align_val_t(align));
+        CHECK(reinterpret_cast<uintptr_t>(ptr) % align == 0);
+        std::memset(ptr, 0xAA, size);
+        ::operator delete(ptr, std::align_val_t(align));
     }
 }
